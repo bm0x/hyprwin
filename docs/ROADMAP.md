@@ -37,8 +37,18 @@
 - [x] Sistema de temas compartido (`theme:*` en la config; barra y settings lo
       aplican; faltan notificaciones y widgets)
 - [x] Menú contextual propio (barra) y bandeja (fase 1)
+- [x] `hyprshell`: superficie de shell centrada (consola, ajustes, temas,
+      widgets), instancia única, `Ctrl+Alt+S`, Esc oculta en vez de cerrar y
+      fallback a `hyprwin-settings.exe`
+- [x] Bienvenida separada de los ajustes: guía de comandos/atajos al arrancar
+      sin ventana activa, oculta al enfocar otra aplicación y de vuelta al
+      enfocar el escritorio
+- [x] Reloj/fecha de escritorio estilizado cuando la bienvenida está oculta
+- [x] Ocultado opcional de taskbar e iconos del escritorio (`shell:*`,
+      restaurado al salir)
 - [ ] Host de widgets con WebView2 (un sandbox por widget)
-- [ ] Reemplazo de shell opcional con modo de recuperación
+- [ ] Reemplazo de shell opcional con modo de recuperación (Winlogon\Shell;
+      el ocultado en user space ya está hecho)
 
 ## Fase 3 - Plataforma y seguridad
 

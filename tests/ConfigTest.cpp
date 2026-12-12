@@ -72,9 +72,23 @@ int main() {
     const auto clamped = writeFile("clamped.conf", "bar:size = 9999\n");
     expect(hw::loadConfig(clamped).barSize == 128, "bar:size clamps high");
 
+    // Shell surface keys: independent flags, both off unless asked for.
+    const auto surface = writeFile("surface.conf", "shell:hide_taskbar = true\n"
+                                                   "shell:hide_desktop = yes\n");
+    const auto surfaceConfig = hw::loadConfig(surface);
+    expect(surfaceConfig.shellHideTaskbar, "shell:hide_taskbar true");
+    expect(surfaceConfig.shellHideDesktop, "shell:hide_desktop yes");
+
+    const auto surfaceOff = writeFile("surfaceoff.conf", "shell:hide_taskbar = false\n"
+                                                         "shell:hide_desktop = off\n");
+    const auto surfaceOffConfig = hw::loadConfig(surfaceOff);
+    expect(!surfaceOffConfig.shellHideTaskbar, "shell:hide_taskbar false");
+    expect(!surfaceOffConfig.shellHideDesktop, "shell:hide_desktop off");
+
     // Missing file keeps every default, including the theme.
     const auto missing = hw::loadConfig(g_root / "does-not-exist.conf");
     expect(missing.barEnabled && missing.barEdge == "top" && missing.barSize == 30, "defaults preserved without file");
+    expect(!missing.shellHideTaskbar && !missing.shellHideDesktop, "shell surface stays visible by default");
     expect(missing.theme.barBg == 0x16161eu, "default theme preserved without file");
 
     // updateConfigKeys rewrites only what it is asked to change.

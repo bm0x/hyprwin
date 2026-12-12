@@ -71,6 +71,14 @@
         <File Id="hyprwinSettingsExe" Source="build\hyprwin-settings.exe" />
         <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Settings" Type="integer" Value="1" KeyPath="yes" />
       </Component>
+      <Component Id="HyprwinApi" Guid="8A2C4E61-3F7B-4D9A-B6E8-1C5D0F2A7B93">
+        <File Id="hyprwinApiDll" Source="build\hyprwin_api.dll" />
+        <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Api" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="HyprwinShell" Guid="5B6D7E84-91A2-4F3B-8C57-6E1D2A9B0F45">
+        <File Id="hyprshellExe" Source="build\hyprshell.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Shell" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
       <Component Id="HyprwinCtl" Guid="4D9A6F54-6E71-40AD-BF48-5C3BAE9A7D44">
         <File Id="hyprwinctlExe" Source="build\hyprwinctl.exe" />
         <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Ctl" Type="integer" Value="1" KeyPath="yes" />
@@ -109,6 +117,11 @@
                   Name="Hyprwin Settings"
                   Description="Open the Hyprwin options panel"
                   Target="[INSTALLFOLDER]hyprwin-settings.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <Shortcut Id="ShellShortcut"
+                  Name="Hyprwin Shell"
+                  Description="Open the Hyprwin shell surface (the main way to configure the system)"
+                  Target="[INSTALLFOLDER]hyprshell.exe"
                   WorkingDirectory="INSTALLFOLDER" />
         <Shortcut Id="BarShortcut"
                   Name="Hyprwin Bar"

@@ -151,6 +151,10 @@ Config loadConfig(const std::filesystem::path& path) {
                              value.c_str());
         } else if (key == "bar:size")
             config.barSize = std::clamp(std::atoi(value.c_str()), 8, 128);
+        else if (key == "shell:hide_taskbar")
+            config.shellHideTaskbar = parseBool(value);
+        else if (key == "shell:hide_desktop")
+            config.shellHideDesktop = parseBool(value);
         else
             std::fprintf(stderr, "[hyprwin] %s:%d: unknown key '%s'\n", path.string().c_str(), lineNumber, key.c_str());
     }

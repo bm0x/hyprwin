@@ -24,7 +24,12 @@ Fase 1 completa + fase 2 en curso:
 - [x] Icono de bandeja con menú (tiling, layout, workspaces, salir)
 - [x] `hyprbar`: barra propia por monitor en 4 bordes, con reserva de área de trabajo
 - [x] `hyprwin-settings`: panel de opciones sobre IPC + archivo
+- [x] `hyprshell`: superficie de shell centrada en pantalla (consola, ajustes,
+      temas, widgets) con ocultado opcional de escritorio y taskbar
 - [x] Sistema de temas (`theme:*`) compartido por barra y settings
+- [x] API interna compartida (`hyprwin_api.dll`): estado en memoria compartida
+      y evento de cambio, para que los frontends reaccionen en tiempo real
+      (sin sondeo al pipe)
 - [x] Validador de paquetes de widgets (manifiesto, rutas, permisos, tamaño)
 - [ ] Host de widgets WebView2 (fase 2)
 
@@ -66,6 +71,11 @@ basta descomprimir el toolchain en una ruta **sin espacios** (limitación de
 MinGW) y compilar a mano (`build.cmd` hace exactamente esto):
 
 ```powershell
+# API interna compartida (debe compilarse primero)
+g++ -std=c++20 -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -shared -Isrc `
+    src\api\HyprwinApi.cpp -o build\hyprwin_api.dll `
+    -Wl,--out-implib,build\libhyprwin_api.a
+
 # core (cwd = hyprwin/)
 g++ -std=c++20 -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -municode -mwindows -Isrc `
     src\main.cpp src\ipc\IpcServer.cpp src\ipc\IpcClient.cpp src\core\Config.cpp `
@@ -83,6 +93,12 @@ g++ -std=c++20 -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -municode -mwindows
     src\settings\hyprwinsettings.cpp src\ipc\IpcClient.cpp src\core\Config.cpp `
     -o build\hyprwin-settings.exe -lcomctl32 -lcomdlg32 -lshell32
 
+# superficie de shell (la cara del sistema)
+g++ -std=c++20 -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -municode -mwindows -Isrc `
+    src\shell\hyprshell.cpp src\ipc\IpcClient.cpp src\core\Config.cpp `
+    src\core\WidgetManifest.cpp `
+    -o build\hyprshell.exe -lcomdlg32 -lshell32 -lgdi32
+
 # cliente y tests
 g++ -std=c++20 -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -Isrc `
     tools\hyprwinctl.cpp src\ipc\IpcClient.cpp -o build\hyprwinctl.exe
@@ -98,9 +114,17 @@ Sin `-static` necesitas el directorio `bin` del toolchain en el `PATH`.
 
 ```powershell
 .\build\hyprwin.exe           # el core: tiling, workspaces, IPC, bandeja
+.\build\hyprshell.exe         # la superficie de shell (o Ctrl+Alt+S con el core corriendo)
 .\build\hyprbar.exe           # la barra (opcional, una ventana por monitor)
-.\build\hyprwin-settings.exe  # el panel de opciones (opcional)
+.\build\hyprwin-settings.exe  # panel de respaldo, solo si el shell no abre
 ```
+
+`hyprshell.exe` es la cara del sistema: consola de comandos, ajustes, temas y
+widgets en un panel centrado. **Esc o el botón de cerrar lo ocultan** (no lo
+cierran): vuelve con `Ctrl+Alt+S`, con el menú de bandeja *Shell* o con su
+acceso directo, y solo el comando `quit` detiene Hyprwin y restaura el
+escritorio. Hay una única instancia: un segundo arranque enfoca la que ya
+corre.
 
 Copia `config/hyprwin.conf` al directorio actual si quieres personalizar el
 comportamiento (gaps, layout, barra, tema):
@@ -113,6 +137,9 @@ bar:edge = top          # top | bottom | left | right
 bar:size = 30
 theme:bar_bg = #16161e
 theme:bar_active = #7aa2f7
+# Opcional: ocultar taskbar e iconos mientras Hyprwin corre (se restauran al salir)
+shell:hide_taskbar = false
+shell:hide_desktop = false
 ```
 
 | Atajo | Acción |
@@ -122,6 +149,7 @@ theme:bar_active = #7aa2f7
 | `Ctrl+Alt+1..9` | Cambiar de workspace en el monitor activo |
 | `Ctrl+Alt+Shift+1..9` | Mover la ventana enfocada a un workspace |
 | `Ctrl+Alt+Q` | Salir |
+| `Ctrl+Alt+S` | Abrir/traer el shell (`hyprshell.exe`) |
 | `Ctrl+Alt+←` / `Ctrl+Alt+→` | Foco anterior / siguiente |
 
 ## IPC
@@ -138,6 +166,7 @@ Mientras Hyprwin corre:
 .\build\hyprwinctl.exe dispatch workspace 2
 .\build\hyprwinctl.exe dispatch movetoworkspace 3
 .\build\hyprwinctl.exe dispatch workspaceat 2 960 10   # workspace del monitor bajo (x, y)
+.\build\hyprwinctl.exe dispatch shell                  # abre la superficie de shell
 
 # Opciones en vivo (lectura y escritura)
 .\build\hyprwinctl.exe getoption
@@ -158,7 +187,7 @@ Mientras Hyprwin corre:
 ```
 
 El instalador es **per-user** (va a `%LOCALAPPDATA%\Hyprwin`, no pide
-administrador), instala los cuatro ejecutables, `hyprwin.conf`, documentación y
+administrador), instala los cinco ejecutables, `hyprwin.conf`, documentación y
 accesos directos en el Menú Inicio, y desinstala limpio (carpeta, accesos y
 `HKCU\Software\Hyprwin`). Los validates ICE38/ICE64/ICE91 de WiX pasan; los
 ICE91 restantes son solo el aviso esperado de "instalación per-user".

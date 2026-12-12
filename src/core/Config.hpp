@@ -34,6 +34,10 @@ struct Config {
     bool                     barEnabled = true;
     std::string              barEdge    = "top"; // top | bottom | left | right
     int                      barSize    = 30;    // logical px at 96 DPI
+    // Shell surface. Off by default: hiding the taskbar also hides the tray,
+    // so it is a deliberate opt-in (see docs/DESIGN.md, "Shell").
+    bool                     shellHideTaskbar = false;
+    bool                     shellHideDesktop = false;
 };
 
 // Parses a `category:key = value` configuration file.

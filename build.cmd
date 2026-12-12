@@ -60,18 +60,32 @@ call :package
 exit /b %errorlevel%
 
 :build_all
+echo [build] compiling hyprwin_api.dll
+g++ -std=c++20 -Wall -Wextra -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -shared -Isrc ^
+    src\api\HyprwinApi.cpp ^
+    -o build\hyprwin_api.dll -Wl,--out-implib,build\libhyprwin_api.a
+if errorlevel 1 exit /b 1
+
 echo [build] compiling hyprwin.exe
 g++ -std=c++20 -Wall -Wextra -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -municode -mwindows -Isrc ^
     src\main.cpp src\ipc\IpcServer.cpp src\ipc\IpcClient.cpp src\core\Config.cpp ^
     src\core\DwindleLayout.cpp src\core\Layout.cpp src\core\MasterLayout.cpp ^
     src\core\MonocleLayout.cpp src\core\WidgetManifest.cpp ^
-    -o build\hyprwin.exe -ldwmapi -lshell32
+    src\platform\win32\ShellWindows.cpp ^
+    -o build\hyprwin.exe -ldwmapi -lshell32 -Lbuild -lhyprwin_api
+if errorlevel 1 exit /b 1
+
+echo [build] compiling hyprshell.exe
+g++ -std=c++20 -Wall -Wextra -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -municode -mwindows -Isrc ^
+    src\shell\hyprshell.cpp src\ipc\IpcClient.cpp src\core\Config.cpp ^
+    src\core\WidgetManifest.cpp ^
+    -o build\hyprshell.exe -lcomdlg32 -lshell32 -Lbuild -lhyprwin_api
 if errorlevel 1 exit /b 1
 
 echo [build] compiling hyprbar.exe
 g++ -std=c++20 -Wall -Wextra -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -municode -mwindows -Isrc ^
     src\bar\hyprbar.cpp src\ipc\IpcClient.cpp src\core\Config.cpp ^
-    -o build\hyprbar.exe -lgdi32 -lshell32
+    -o build\hyprbar.exe -lgdi32 -lshell32 -Lbuild -lhyprwin_api
 if errorlevel 1 exit /b 1
 
 echo [build] compiling hyprwin-settings.exe

@@ -115,6 +115,15 @@ Hyprland, sin prometer compatibilidad binaria de scripts.
 
 ## 7. IPC
 
+- **API interna (`hyprwin_api.dll`)**: el core publica el estado vivo en
+  memoria compartida y señala un evento con nombre en cada cambio; barra,
+  shell y settings lo esperan en su bucle de mensajes
+  (`MsgWaitForMultipleObjectsEx`) y reaccionan al instante, sin sondear. La
+  misma DLL expone el envío de comandos al pipe para que los frontends no
+  dupliquen el cliente.
+- El pipe `\\.\pipe\hyprwin` sigue siendo la superficie externa
+  (`hyprwinctl`, herramientas, scripts).
+
 Protocolo de texto, una petición por conexión:
 
 - `ping` → `pong`
@@ -133,6 +142,26 @@ Fase 3+: streaming de eventos y respuestas JSON equivalentes a
 
 La "cara" del proyecto son procesos propios, no la taskbar de Explorer:
 
+- `hyprshell.exe` **(hecho)**: la cara principal del sistema. Panel centrado
+  en pantalla (`WS_POPUP | WS_THICKFRAME` + `WS_EX_TOOLWINDOW`: fuera del
+  tiling y de Alt+Tab) dibujado con GDI double-buffered y tipografía
+  monoespaciada. Arranca en **WELCOME**, una guía de qué se puede hacer
+  (comandos, atajos, estado del core) separada de los menús de ajustes
+  (SYSTEM / LAYOUT / THEME / WIDGETS / VIEW): el shell enseña, no configura y
+  explica a la vez. Se abre al iniciar solo si no hay ninguna ventana activa y
+  se retira en cuanto otra aplicación toma el foco (la bienvenida no tapa
+  trabajo real); al enfocar el escritorio desnudo vuelve. **Esc y el botón de
+  cerrar lo ocultan, no lo cierran**: vuelve con `Ctrl+Alt+S`, el menú de
+  bandeja o su acceso directo, y solo `quit` detiene Hyprwin y restaura el
+  escritorio. Instancia única por mutex; si `hyprshell.exe` falta o no arranca,
+  el core cae en `hyprwin-settings.exe` (respaldo) y, si tampoco, avisa.
+  `shell:hide_taskbar` / `shell:hide_desktop` ocultan taskbar e iconos de forma
+  idempotente mientras el core corre y se restauran en la salida.
+- **Reloj de escritorio**: segunda ventana del shell (`HyprwinClockWindow`,
+  `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`, al fondo del
+  z-order) que aparece cuando la bienvenida está oculta: hora grande y fecha
+  con el mismo tema, para que el escritorio vacío no sea solo un fondo de
+  pantalla. Nunca recibe clics ni aparece en Alt+Tab.
 - `hyprbar.exe` **(hecho)**: una ventana por monitor en el borde configurado
   (`bar:edge`), dibujada con GDI (Direct2D queda para cuando haya animación
   que justifique el coste). Muestra workspaces 1..9 (clic → `dispatch
@@ -147,7 +176,13 @@ La "cara" del proyecto son procesos propios, no la taskbar de Explorer:
   `HyprwinBarWindow` y recorta el área de trabajo de ese borde antes de
   calcular el layout, así los ventanales no quedan debajo de la barra; se
   revisa en cada retile y en el sondeo de un segundo.
-- Reemplazo de shell **opcional**: registrar nuestro shell en
+- Ocultado de la superficie de Explorer **en user space** (hecho):
+  `shell:hide_taskbar` / `shell:hide_desktop` ocultan `Shell_TrayWnd` (y las
+  secundarias) y los iconos del escritorio (`Progman` + `SHELLDLL_DefView`)
+  mientras Hyprwin corre, re-aplicados de forma barata en el watchdog de un
+  segundo, y restaurados en `WM_DESTROY`. Por defecto apagados, porque ocultar
+  la taskbar oculta también la bandeja.
+- Reemplazo de shell **opcional** (pendiente): registrar nuestro shell en
   `Winlogon\Shell` para que desaparezca la taskbar de Windows. Nunca por
   defecto: requiere modo de recuperación y salida de emergencia (`Ctrl+Alt+Q`)
   antes de habilitarse.

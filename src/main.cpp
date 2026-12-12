@@ -15,11 +15,13 @@
 #include <utility>
 #include <vector>
 
+#include "api/HyprwinApi.h"
 #include "core/Config.hpp"
 #include "core/DwindleLayout.hpp"
 #include "core/Layout.hpp"
 #include "core/MasterLayout.hpp"
 #include "ipc/IpcServer.hpp"
+#include "platform/win32/ShellWindows.hpp"
 
 #ifdef _MSC_VER
 #pragma comment(lib, "dwmapi.lib")
@@ -44,6 +46,7 @@ enum HotkeyId : int {
     HK_FOCUS_NEXT,
     HK_FOCUS_PREV,
     HK_CYCLE_LAYOUT,
+    HK_SHELL,
     HK_WORKSPACE_BASE     = 100, // + 1..9
     HK_MOVE_WORKSPACE_BASE = 200, // + 1..9
 };
@@ -87,6 +90,7 @@ std::unordered_map<HMONITOR, MonitorWorkspaceState>         g_monitorStates;
 std::unordered_map<std::uintmax_t, std::pair<HMONITOR, int>> g_windowWorkspace;
 std::unordered_set<std::uintmax_t>                           g_hiddenByWorkspace;
 std::vector<RECT>                                            g_barRects;
+bool                                                        g_launchedBar = false;
 std::unordered_map<std::uintmax_t, RECT>                     g_originalPlacement;
 std::uintmax_t                                              g_focused       = 0;
 bool                                                        g_retilePending = false;
@@ -113,6 +117,11 @@ struct OptionsSnapshot {
     std::string                layout      = "dwindle";
     float                      masterRatio = 0.6f;
     int                        masterCount = 1;
+    bool                       barEnabled  = true;
+    std::string                barEdge     = "top";
+    int                        barSize     = 30;
+    bool                       shellHideTaskbar = false;
+    bool                       shellHideDesktop = false;
     std::vector<MonitorSnapshot> monitors;
 };
 
@@ -207,6 +216,11 @@ bool isCandidate(HWND hwnd) {
 
 bool isTileable(HWND hwnd) {
     return isCandidate(hwnd) && IsWindowVisible(hwnd) && !IsIconic(hwnd);
+}
+
+bool hasActiveWindow() {
+    const HWND foreground = GetForegroundWindow();
+    return foreground && IsWindowVisible(foreground) && isCandidate(foreground);
 }
 
 BOOL CALLBACK enumCandidateProc(HWND hwnd, LPARAM data) {
@@ -318,8 +332,44 @@ void publishOptions() {
     }
 
     std::lock_guard lock(g_optionsMutex);
-    g_options = OptionsSnapshot{g_config.gapsIn, g_config.gapsOut, g_tiling, workspace, layout, g_config.masterRatio, g_config.masterCount,
-                                std::move(monitors)};
+    g_options = OptionsSnapshot{.gapsIn           = g_config.gapsIn,
+                                .gapsOut          = g_config.gapsOut,
+                                .tiling           = g_tiling,
+                                .workspace        = workspace,
+                                .layout           = layout,
+                                .masterRatio      = g_config.masterRatio,
+                                .masterCount      = g_config.masterCount,
+                                .barEnabled       = g_config.barEnabled,
+                                .barEdge          = g_config.barEdge,
+                                .barSize          = g_config.barSize,
+                                .shellHideTaskbar = g_config.shellHideTaskbar,
+                                .shellHideDesktop = g_config.shellHideDesktop,
+                                .monitors         = std::move(monitors)};
+
+    // Same state for the shared-memory API: frontends wake up on the event
+    // instead of polling the pipe.
+    HyprwinState state{};
+    state.version          = HYPRWIN_API_VERSION;
+    state.tiling           = g_tiling ? 1u : 0u;
+    state.gapsIn           = g_config.gapsIn;
+    state.gapsOut          = g_config.gapsOut;
+    state.workspace        = workspace;
+    state.masterCount      = g_config.masterCount;
+    state.masterRatio      = g_config.masterRatio;
+    state.barEnabled       = g_config.barEnabled ? 1u : 0u;
+    state.barSize          = g_config.barSize;
+    state.shellHideTaskbar = g_config.shellHideTaskbar ? 1u : 0u;
+    state.shellHideDesktop = g_config.shellHideDesktop ? 1u : 0u;
+    state.themeBg          = g_config.theme.bg;
+    state.themeFg          = g_config.theme.fg;
+    state.themeAccent      = g_config.theme.accent;
+    state.themeBarBg       = g_config.theme.barBg;
+    state.themeBarFg       = g_config.theme.barFg;
+    state.themeBarActive   = g_config.theme.barActive;
+    lstrcpynA(state.layout, layout.c_str(), static_cast<int>(sizeof(state.layout)));
+    lstrcpynA(state.barEdge, g_config.barEdge.c_str(), static_cast<int>(sizeof(state.barEdge)));
+
+    hyprwin_host_publish(&state);
 }
 
 // Bar windows reserve space on their edge so tiled windows never sit under
@@ -383,7 +433,10 @@ void applyLayout() {
         if (!GetMonitorInfoW(monitor, &monitorInfo))
             continue;
 
-        RECT reserved = monitorInfo.rcWork;
+        // Hiding the taskbar does not grow the work area Explorer reported,
+        // so when it is hidden lay out over the full monitor and let the bar
+        // reserve only its own edge.
+        RECT reserved = g_config.shellHideTaskbar ? monitorInfo.rcMonitor : monitorInfo.rcWork;
         reserveBarSpace(reserved);
         const hw::layout::Rect usable{
             reserved.left,
@@ -687,12 +740,20 @@ void handleOption(Option option, LPARAM value) {
     publishOptions();
 }
 
+// Re-asserts the shell surface. Idempotent and cheap, so the once-a-second
+// watchdog can call it every tick and put the taskbar back down if Explorer
+// decided to show it again.
+void applyShellSurface() {
+    hw::platform::setShellSurfaceHidden(g_config.shellHideTaskbar, g_config.shellHideDesktop);
+}
+
 // Reloads hyprwin.conf at runtime, mirroring Hyprland's live config reload.
 void reloadConfig() {
     const bool        previousTiling = g_tiling;
     const std::string previousLayout = activeLayout().name();
 
     g_config = hw::loadConfig(L"hyprwin.conf");
+    applyShellSurface();
 
     if (g_config.tiling != previousTiling)
         setTiling(g_config.tiling);
@@ -740,7 +801,7 @@ void syncBarSpace() {
 
 void executeCommand(Command command, LPARAM argument = 0) {
     switch (command) {
-        case Command::Quit: PostQuitMessage(0); break;
+        case Command::Quit: DestroyWindow(g_messageWindow); break;
         case Command::ToggleTiling: setTiling(!g_tiling); break;
         case Command::FocusNext: focusNext(true); break;
         case Command::FocusPrev: focusNext(false); break;
@@ -773,6 +834,116 @@ void removeTrayIcon() {
     g_trayAdded = false;
 }
 
+// Opens the shell. hyprwin-settings is the *fallback* surface: it only runs
+// when hyprshell.exe is missing from the install directory or refuses to
+// start, so there is exactly one primary way to manage the system.
+std::filesystem::path executableDir() {
+    std::wstring modulePath(MAX_PATH, L'\0');
+    const DWORD  moduleLength = GetModuleFileNameW(nullptr, modulePath.data(), static_cast<DWORD>(modulePath.size()));
+    return moduleLength > 0 && moduleLength < modulePath.size() ? std::filesystem::path(modulePath.substr(0, moduleLength)).parent_path()
+                                                               : std::filesystem::path(L".");
+}
+
+std::filesystem::path workingDir() {
+    std::wstring currentDir(MAX_PATH, L'\0');
+    const DWORD  currentLength = GetCurrentDirectoryW(static_cast<DWORD>(currentDir.size()), currentDir.data());
+    return currentLength > 0 && currentLength < currentDir.size() ? std::filesystem::path(currentDir.substr(0, currentLength)) : executableDir();
+}
+
+// Executables live next to us, the config lives in the working directory the
+// core was started from, so every frontend reads the same hyprwin.conf.
+bool launchBeside(const std::filesystem::path& executable) {
+    if (!std::filesystem::exists(executable))
+        return false;
+
+    const std::filesystem::path workDir = workingDir();
+
+    SHELLEXECUTEINFOW info{};
+    info.cbSize      = sizeof(info);
+    info.fMask       = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    info.lpVerb      = L"open";
+    info.lpFile      = executable.c_str();
+    info.lpDirectory = workDir.c_str();
+    info.nShow       = SW_SHOWNORMAL;
+    return ShellExecuteExW(&info) != FALSE;
+}
+
+void launchShell() {
+    const std::filesystem::path exeDir = executableDir();
+
+    if (launchBeside(exeDir / L"hyprshell.exe"))
+        return;
+
+    if (!launchBeside(exeDir / L"hyprwin-settings.exe"))
+        MessageBoxW(g_messageWindow, L"Neither hyprshell.exe nor hyprwin-settings.exe could be started.", L"Hyprwin",
+                    MB_ICONWARNING | MB_OK);
+}
+
+// The bar is part of the shell face: when it is enabled, bring it up with the
+// core instead of waiting for the user to start a second executable.
+void ensureBar();
+
+// FindWindowW does not reliably see tool windows, so lookups enumerate: a
+// missed lookup would leave the shell running after the core is gone.
+struct ClassSearch {
+    const wchar_t* className;
+    HWND           found;
+};
+
+BOOL CALLBACK enumClassProc(HWND hwnd, LPARAM data) {
+    auto& search = *reinterpret_cast<ClassSearch*>(data);
+
+    wchar_t className[64]{};
+    if (GetClassNameW(hwnd, className, std::size(className)) != 0 && lstrcmpW(className, search.className) == 0)
+        search.found = hwnd;
+
+    return search.found == nullptr;
+}
+
+HWND findWindowByClass(const wchar_t* className) {
+    ClassSearch search{className, nullptr};
+    EnumWindows(enumClassProc, reinterpret_cast<LPARAM>(&search));
+    return search.found;
+}
+
+// The shell is a frontend of this process, so it must not outlive us: quitting
+// Hyprwin restores the desktop, and a shell left behind would keep showing a
+// core that is no longer there. WM_QUIT lets it leave its message loop on its
+// own instead of being torn down mid-paint.
+void stopShell() {
+    const HWND shell = findWindowByClass(L"HyprwinShellWindow");
+    if (!shell)
+        return;
+
+    DWORD processId = 0;
+    if (const DWORD threadId = GetWindowThreadProcessId(shell, &processId); threadId != 0 && processId != GetCurrentProcessId())
+        PostThreadMessageW(threadId, WM_QUIT, 0, 0);
+}
+
+void ensureBar() {
+    if (!g_config.barEnabled || findWindowByClass(L"HyprwinBarWindow"))
+        return;
+
+    g_launchedBar = launchBeside(executableDir() / L"hyprbar.exe");
+}
+
+// Only a bar this process started is ours to stop: one the user launched by
+// hand keeps running after the core exits.
+void stopBar() {
+    if (!g_launchedBar)
+        return;
+
+    g_launchedBar = false;
+
+    const HWND bar = findWindowByClass(L"HyprwinBarWindow");
+    if (!bar)
+        return;
+
+    DWORD processId = 0;
+    if (const DWORD threadId = GetWindowThreadProcessId(bar, &processId); threadId != 0 && processId != GetCurrentProcessId())
+        PostThreadMessageW(threadId, WM_QUIT, 0, 0);
+}
+
 void showTrayMenu() {
     POINT cursor{};
     GetCursorPos(&cursor);
@@ -783,6 +954,8 @@ void showTrayMenu() {
 
     const std::string currentLayout = activeLayout().name();
 
+    AppendMenuW(menu, MF_STRING, 3, L"Shell");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g_tiling ? MF_CHECKED : 0), 1, L"Tiling");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -819,6 +992,10 @@ void showTrayMenu() {
         executeCommand(Command::Quit);
         return;
     }
+    if (choice == 3) {
+        launchShell();
+        return;
+    }
     if (choice >= 10 && choice <= 12) {
         executeCommand(choice == 10 ? Command::LayoutDwindle : choice == 11 ? Command::LayoutMaster : Command::LayoutMonocle);
         return;
@@ -852,6 +1029,21 @@ void CALLBACK onWinEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, L
         return;
     if (event >= EVENT_OBJECT_CREATE && idObject != OBJID_WINDOW)
         return;
+
+    // The shell is the welcome surface: when the bare desktop is focused
+    // again, bring it back instead of leaving just a wallpaper.
+    if (event == EVENT_SYSTEM_FOREGROUND) {
+        wchar_t className[64]{};
+        GetClassNameW(hwnd, className, std::size(className));
+        const bool desktop = lstrcmpW(className, L"Progman") == 0 || lstrcmpW(className, L"WorkerW") == 0;
+
+        const HWND shell = findWindowByClass(L"HyprwinShellWindow");
+        if (desktop && shell && !IsWindowVisible(shell)) {
+            ShowWindow(shell, SW_SHOW);
+            SetForegroundWindow(shell);
+        }
+    }
+
     scheduleRetile();
 }
 
@@ -878,6 +1070,7 @@ LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 case HK_FOCUS_NEXT: executeCommand(Command::FocusNext); break;
                 case HK_FOCUS_PREV: executeCommand(Command::FocusPrev); break;
                 case HK_CYCLE_LAYOUT: executeCommand(Command::LayoutCycle); break;
+                case HK_SHELL: launchShell(); break;
                 default: break;
             }
             return 0;
@@ -908,10 +1101,16 @@ LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             if (wParam == kConfigTimer) {
                 checkConfigReload();
                 syncBarSpace();
+                applyShellSurface();
                 return 0;
             }
             break;
-        case WM_DESTROY: PostQuitMessage(0); return 0;
+        case WM_DESTROY:
+            stopShell();
+            stopBar();
+            hw::platform::restoreShellSurface();
+            PostQuitMessage(0);
+            return 0;
         default: break;
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);
@@ -929,8 +1128,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
+    // Publish the live state for the frontends through the shared API.
+    hyprwin_host_start();
+
     g_config = hw::loadConfig(L"hyprwin.conf");
     g_tiling = g_config.tiling;
+    applyShellSurface();
     publishOptions();
 
     std::error_code configError;
@@ -951,11 +1154,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
     addTrayIcon();
 
+    // The shell is the face of the system: bring up the bar and the centered
+    // shell surface as a welcome, so hiding the taskbar never leaves an empty
+    // desktop with no way in.
+    ensureBar();
+    if (!hasActiveWindow())
+        launchShell();
+
     bool hotkeysOk = RegisterHotKey(g_messageWindow, HK_QUIT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q') != FALSE;
     hotkeysOk      = (RegisterHotKey(g_messageWindow, HK_TOGGLE_TILING, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'T') != FALSE) && hotkeysOk;
     hotkeysOk      = (RegisterHotKey(g_messageWindow, HK_FOCUS_NEXT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_RIGHT) != FALSE) && hotkeysOk;
     hotkeysOk      = (RegisterHotKey(g_messageWindow, HK_FOCUS_PREV, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_LEFT) != FALSE) && hotkeysOk;
     hotkeysOk      = (RegisterHotKey(g_messageWindow, HK_CYCLE_LAYOUT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'L') != FALSE) && hotkeysOk;
+    // The shell is the primary surface: with the taskbar hidden it is the
+    // only way back in, so it gets its own global hotkey.
+    hotkeysOk      = (RegisterHotKey(g_messageWindow, HK_SHELL, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S') != FALSE) && hotkeysOk;
 
     for (int i = 1; i <= 9; ++i) {
         hotkeysOk = (RegisterHotKey(g_messageWindow, HK_WORKSPACE_BASE + i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '0' + i) != FALSE) && hotkeysOk;
@@ -1010,6 +1223,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 add("master:mfact = " + std::to_string(options.masterRatio));
             if (key.empty() || key == "master:mcount")
                 add("master:mcount = " + std::to_string(options.masterCount));
+            if (key.empty() || key == "bar:enabled")
+                add(std::string("bar:enabled = ") + (options.barEnabled ? "true" : "false"));
+            if (key.empty() || key == "bar:edge")
+                add("bar:edge = " + options.barEdge);
+            if (key.empty() || key == "bar:size")
+                add("bar:size = " + std::to_string(options.barSize));
+            if (key.empty() || key == "shell:hide_taskbar")
+                add(std::string("shell:hide_taskbar = ") + (options.shellHideTaskbar ? "true" : "false"));
+            if (key.empty() || key == "shell:hide_desktop")
+                add(std::string("shell:hide_desktop = ") + (options.shellHideDesktop ? "true" : "false"));
 
             return out.empty() ? "unknown option: " + key : out;
         }
@@ -1106,6 +1329,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             const std::string verb = request.substr(9);
             if (verb == "quit")
                 return dispatch(Command::Quit);
+            if (verb == "shell") {
+                launchShell();
+                return "ok";
+            }
             if (verb == "toggle")
                 return dispatch(Command::ToggleTiling);
             if (verb == "focusnext")
@@ -1168,6 +1395,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     removeTrayIcon();
 
+    // Safety net: even if the loop ended without WM_DESTROY (a direct
+    // PostQuitMessage), never leave the shell running or the desktop hidden.
+    stopShell();
+    stopBar();
+    hw::platform::restoreShellSurface();
+
     // Never leave windows hidden if the process exits while other workspaces
     // are active (e.g. user quits with windows on workspaces 2..9).
     for (const auto id : g_hiddenByWorkspace) {
@@ -1191,6 +1424,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     UnregisterHotKey(g_messageWindow, HK_FOCUS_NEXT);
     UnregisterHotKey(g_messageWindow, HK_FOCUS_PREV);
     UnregisterHotKey(g_messageWindow, HK_CYCLE_LAYOUT);
+    UnregisterHotKey(g_messageWindow, HK_SHELL);
     for (int i = 1; i <= 9; ++i) {
         UnregisterHotKey(g_messageWindow, HK_WORKSPACE_BASE + i);
         UnregisterHotKey(g_messageWindow, HK_MOVE_WORKSPACE_BASE + i);
@@ -1198,6 +1432,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     ReleaseMutex(instanceMutex);
     CloseHandle(instanceMutex);
+
+    hyprwin_host_stop();
 
     return 0;
 }

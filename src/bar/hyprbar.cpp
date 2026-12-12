@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "api/HyprwinApi.h"
 #include "core/Config.hpp"
 #include "ipc/IpcClient.hpp"
 
@@ -41,6 +42,27 @@ COLORREF rgb(std::uint32_t color) {
     return RGB((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
 }
 
+// Blends two theme colors; used for muted text and hairlines.
+COLORREF mixColor(COLORREF a, COLORREF b, int bWeight) {
+    const auto channel = [a, b, bWeight](int shift) -> int {
+        const int value = (static_cast<int>((a >> shift) & 0xFF) * (100 - bWeight) + static_cast<int>((b >> shift) & 0xFF) * bWeight) / 100;
+        return std::clamp(value, 0, 255);
+    };
+    return RGB(channel(0), channel(8), channel(16));
+}
+
+void roundedRect(HDC dc, const RECT& rect, COLORREF fillColor, COLORREF borderColor, int radius) {
+    const HBRUSH  brush = CreateSolidBrush(fillColor);
+    const HPEN    pen   = CreatePen(PS_SOLID, 1, borderColor);
+    const HGDIOBJ oldBrush = SelectObject(dc, brush);
+    const HGDIOBJ oldPen   = SelectObject(dc, pen);
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
 int scale(int value, int dpi) {
     return MulDiv(value, dpi, 96);
 }
@@ -51,6 +73,7 @@ struct Bar {
     HWND                              hwnd       = nullptr;
     HMONITOR                          monitor    = nullptr;
     HFONT                             font       = nullptr;
+    HFONT                             fontBold   = nullptr;
     int                               dpi        = 96;
     int                               workspace  = 1;
     std::string                       layout      = "dwindle";
@@ -199,9 +222,9 @@ void paint(Bar& bar) {
         SetBkMode(mem, TRANSPARENT);
 
         const bool vertical = height > width;
-        const int  pad      = scale(4, bar.dpi);
-        const int  button   = scale(vertical ? 22 : 24, bar.dpi);
-        const int  step     = button + scale(3, bar.dpi);
+        const int  pad      = scale(5, bar.dpi);
+        const int  button   = scale(vertical ? 24 : 26, bar.dpi);
+        const int  step     = button + scale(2, bar.dpi);
 
         int cursor = pad;
         for (int i = 0; i < kWorkspaceCount; ++i) {
@@ -210,37 +233,50 @@ void paint(Bar& bar) {
 
             const bool active = bar.online && (i + 1 == bar.workspace);
             if (active) {
-                HBRUSH accent = CreateSolidBrush(rgb(theme.barActive));
-                FillRect(mem, &rect, accent);
-                DeleteObject(accent);
+                RECT pill = rect;
+                InflateRect(&pill, -scale(1, bar.dpi), -scale(3, bar.dpi));
+                roundedRect(mem, pill, rgb(theme.barActive), rgb(theme.barActive), scale(7, bar.dpi));
             }
 
-            SetTextColor(mem, rgb(active ? theme.barBg : theme.barFg));
-            const wchar_t label[2] = {static_cast<wchar_t>(L'0' + i + 1), L'\0'};
-            DrawTextW(mem, label, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            const COLORREF label = active ? rgb(theme.barBg) : bar.online ? rgb(theme.barFg) : mixColor(rgb(theme.barBg), rgb(theme.barFg), 40);
+            SetTextColor(mem, label);
+            const wchar_t labelText[2] = {static_cast<wchar_t>(L'0' + i + 1), L'\0'};
+            DrawTextW(mem, labelText, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
             cursor += step;
         }
 
         if (!vertical) {
-            SetTextColor(mem, rgb(theme.barFg));
-            RECT layout{cursor + pad, pad, cursor + pad + scale(72, bar.dpi), height - pad};
+            // Hairline between the workspaces and the layout, then the layout
+            // name, the focused title and a bold clock.
+            const int  separatorX = cursor + pad;
+            const RECT separator{separatorX, scale(8, bar.dpi), separatorX + 1, height - scale(8, bar.dpi)};
+            HBRUSH     separatorBrush = CreateSolidBrush(mixColor(rgb(theme.barBg), rgb(theme.barFg), 22));
+            FillRect(mem, &separator, separatorBrush);
+            DeleteObject(separatorBrush);
+
+            SetTextColor(mem, mixColor(rgb(theme.barBg), rgb(theme.barFg), 70));
+            RECT layout{separatorX + scale(8, bar.dpi), pad, separatorX + scale(8, bar.dpi) + scale(72, bar.dpi), height - pad};
             bar.layoutRect = layout;
             const std::string layoutText = bar.online ? bar.layout : "offline";
             DrawTextA(mem, layoutText.c_str(), -1, &layout, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             if (!g_title.empty()) {
                 RECT title{layout.right + pad, pad, width - scale(64, bar.dpi) - pad, height - pad};
-                if (title.right > title.left)
+                if (title.right > title.left) {
+                    SetTextColor(mem, rgb(theme.barFg));
                     DrawTextW(mem, g_title.c_str(), -1, &title, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
             }
 
-            RECT clock{width - scale(56, bar.dpi), pad, width - pad, height - pad};
+            HGDIOBJ oldFont = SelectObject(mem, bar.fontBold ? bar.fontBold : bar.font);
+            RECT    clock{width - scale(56, bar.dpi), pad, width - pad, height - pad};
             SetTextColor(mem, rgb(theme.accent));
             DrawTextW(mem, g_clock.c_str(), -1, &clock, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(mem, oldFont);
         } else {
             // A vertical bar has no room for a clock or the window title.
-            SetTextColor(mem, rgb(theme.barFg));
+            SetTextColor(mem, mixColor(rgb(theme.barBg), rgb(theme.barFg), 70));
             RECT layout{pad, cursor + pad, width - pad, cursor + pad + scale(20, bar.dpi)};
             bar.layoutRect = layout;
             const std::string layoutText = bar.online && !bar.layout.empty() ? bar.layout.substr(0, 1) : "-";
@@ -355,8 +391,10 @@ void createBar(HMONITOR monitor) {
         return;
 
     bar->dpi  = GetDpiForWindow(bar->hwnd);
-    bar->font = CreateFontW(-scale(9, bar->dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    bar->font = CreateFontW(-scale(11, bar->dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    bar->fontBold = CreateFontW(-scale(11, bar->dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     SetTimer(bar->hwnd, kTimerId, kTickMs, nullptr);
 
     positionBar(*bar); // re-run now that the real DPI is known
@@ -375,6 +413,8 @@ void destroyBars() {
         DestroyWindow(bar->hwnd);
         if (bar->font)
             DeleteObject(bar->font);
+        if (bar->fontBold)
+            DeleteObject(bar->fontBold);
     }
     g_bars.clear();
 }
@@ -491,12 +531,39 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     recreateBars();
 
+    // Real-time refresh: the core signals every state change through the
+    // shared API. The 1 s timer stays for the clock and as a fallback.
+    hyprwin_client_connect();
+    HANDLE      apiEvent = static_cast<HANDLE>(hyprwin_client_event());
+    const DWORD apiEventCount = apiEvent ? 1 : 0;
+
     MSG message{};
-    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
+    for (;;) {
+        const DWORD wait = MsgWaitForMultipleObjectsEx(apiEventCount, &apiEvent, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+
+        if (apiEventCount && wait == WAIT_OBJECT_0) {
+            refreshAll();
+            continue;
+        }
+
+        if (wait != WAIT_OBJECT_0 + apiEventCount)
+            break;
+
+        bool quit = false;
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT) {
+                quit = true;
+                break;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+
+        if (quit)
+            break;
     }
 
+    hyprwin_client_disconnect();
     destroyBars();
     return 0;
 }

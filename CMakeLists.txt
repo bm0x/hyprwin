@@ -30,13 +30,22 @@ add_library(hyprwin_core STATIC
 )
 target_include_directories(hyprwin_core PUBLIC src)
 
+# The internal API shared by the core and every frontend (shared memory +
+# change event + command pipe), so they stop polling.
+add_library(hyprwin_api SHARED src/api/HyprwinApi.cpp)
+target_include_directories(hyprwin_api PUBLIC src)
+
 # The Win32 shell.
-add_executable(hyprwin WIN32 src/main.cpp)
-target_link_libraries(hyprwin PRIVATE hyprwin_core dwmapi shell32)
+add_executable(hyprwin WIN32 src/main.cpp src/platform/win32/ShellWindows.cpp)
+target_link_libraries(hyprwin PRIVATE hyprwin_core hyprwin_api dwmapi shell32)
+
+# The shell surface: the centered terminal-style panel that owns the desktop.
+add_executable(hyprshell WIN32 src/shell/hyprshell.cpp)
+target_link_libraries(hyprshell PRIVATE hyprwin_core hyprwin_api gdi32 comdlg32 shell32)
 
 # The bar: one window per monitor, thin frontend over the IPC pipe.
 add_executable(hyprbar WIN32 src/bar/hyprbar.cpp)
-target_link_libraries(hyprbar PRIVATE hyprwin_core gdi32 shell32)
+target_link_libraries(hyprbar PRIVATE hyprwin_core hyprwin_api gdi32 shell32)
 
 # The options panel: runtime options over IPC, file options over hyprwin.conf.
 add_executable(hyprwin-settings WIN32 src/settings/hyprwinsettings.cpp)
