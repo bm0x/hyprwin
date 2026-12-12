@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Hyprwin installer (WiX Toolset v3.14, per-user: no admin rights needed).
+  Built by build.cmd:   candle -arch x64 -dVersion=... packaging\hyprwin.wxs
+                        light  -ext WixUIExtension -b <project root> ...
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?ifndef Version ?>
+    <?define Version = "0.2.0" ?>
+  <?endif?>
+
+  <Product Id="*"
+           Name="Hyprwin"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="Hyprwin project"
+           UpgradeCode="81DEA398-12B5-44E1-F38C-9A7FE23EB188">
+
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perUser"
+             Platform="x64"
+             Description="Hyprwin - a Hyprland-style tiling shell for Windows"
+             Comments="Hyprwin $(var.Version)" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Hyprwin is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="HyprwinIcon" SourceFile="packaging\hyprwin.ico" />
+    <Property Id="ARPPRODUCTICON" Value="HyprwinIcon" />
+
+    <!-- Minimal wizard: welcome, license, install. -->
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="WixUILicenseRtf" Value="packaging\license.rtf" />
+    <UIRef Id="WixUI_Minimal" />
+
+    <Feature Id="ProductFeature" Title="Hyprwin" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="ShortcutComponents" />
+    </Feature>
+  </Product>
+
+  <Fragment>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLFOLDER" Name="Hyprwin" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="Hyprwin" />
+      </Directory>
+    </Directory>
+  </Fragment>
+
+  <!--
+    ICE38/ICE64: a per-user (LocalAppData) component must use an HKCU registry
+    key as its KeyPath instead of a file, and the user-profile folder must be
+    cleaned up on uninstall. Every component below therefore owns one registry
+    value under HKCU\Software\Hyprwin\Components.
+  -->
+  <Fragment>
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="HyprwinCore" Guid="1A6F3C21-9B4E-4D7A-8C15-2F0E7B6D4A11">
+        <File Id="hyprwinExe" Source="build\hyprwin.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Core" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="HyprwinBar" Guid="2B7E4D32-8C5F-4E8B-9D26-3A1F8C7E5B22">
+        <File Id="hyprbarExe" Source="build\hyprbar.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Bar" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="HyprwinSettings" Guid="3C8F5E43-7D60-4F9C-AE37-4B2A9D8F6C33">
+        <File Id="hyprwinSettingsExe" Source="build\hyprwin-settings.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Settings" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="HyprwinCtl" Guid="4D9A6F54-6E71-40AD-BF48-5C3BAE9A7D44">
+        <File Id="hyprwinctlExe" Source="build\hyprwinctl.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Ctl" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <!-- NeverOverwrite: an edited hyprwin.conf survives upgrades. -->
+      <Component Id="SampleConfig" Guid="5EAB7065-5F82-41BE-C059-6D4CBF0B8E55" NeverOverwrite="yes">
+        <File Id="hyprwinConf" Source="config\hyprwin.conf" />
+        <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="SampleConfig" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="ProjectDocs" Guid="6FBC8176-4093-42CF-D16A-7E5DC01C9F66" NeverOverwrite="yes">
+        <File Id="readmeFile" Source="README.md" />
+        <File Id="licenseFile" Source="LICENSE" />
+        <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Docs" Type="integer" Value="1" KeyPath="yes" />
+        <!--
+          ICE64: user-profile folders must be gone after uninstall. RemoveFile
+          clears the files (including a hyprwin.conf written at runtime);
+          RemoveFolder is what actually deletes INSTALLFOLDER itself.
+        -->
+        <RemoveFile Id="RemoveInstallFolderFiles" Name="*.*" On="uninstall" />
+        <RemoveFolder Id="RemoveInstallFolderDir" On="uninstall" />
+        <!-- Leave no registry debris behind either. -->
+        <RemoveRegistryKey Id="RemoveHyprwinKeys" Root="HKCU" Key="Software\Hyprwin" Action="removeOnUninstall" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="ShortcutComponents" Directory="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcuts" Guid="70CD9287-31A4-43D0-E27B-8F6ED12DA077">
+        <Shortcut Id="CoreShortcut"
+                  Name="Hyprwin"
+                  Description="Start the Hyprwin shell (tiling, workspaces, IPC)"
+                  Target="[INSTALLFOLDER]hyprwin.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <Shortcut Id="SettingsShortcut"
+                  Name="Hyprwin Settings"
+                  Description="Open the Hyprwin options panel"
+                  Target="[INSTALLFOLDER]hyprwin-settings.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <Shortcut Id="BarShortcut"
+                  Name="Hyprwin Bar"
+                  Description="Start the Hyprwin bar"
+                  Target="[INSTALLFOLDER]hyprbar.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="ApplicationProgramsFolderRemove" On="uninstall" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\Hyprwin"
+                       Name="StartMenuShortcuts"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

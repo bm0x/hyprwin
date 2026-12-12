@@ -1,0 +1,7 @@
+build/
+out/
+dist/
+tools/wix/
+*.user
+*.msi
+*.wixobj
