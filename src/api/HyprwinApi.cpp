@@ -1,5 +1,6 @@
 #define HYPRWIN_API_BUILD
 #include "HyprwinApi.h"
+#include "platform/win32/Security.hpp"
 
 #include <windows.h>
 
@@ -67,11 +68,12 @@ int hyprwin_host_start(void) {
     if (g_host)
         return 1;
 
-    g_mutex = CreateMutexW(nullptr, FALSE, kMutexName);
+    hw::security::OwnerSecurityAttributes ownerSa;
+    g_mutex = CreateMutexW(ownerSa.get(), FALSE, kMutexName);
     if (!g_mutex)
         return 0;
 
-    g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedBlock), kMappingName);
+    g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, ownerSa.get(), PAGE_READWRITE, 0, sizeof(SharedBlock), kMappingName);
     if (!g_mapping) {
         closeHandles();
         return 0;
@@ -83,7 +85,7 @@ int hyprwin_host_start(void) {
         return 0;
     }
 
-    g_event = CreateEventW(nullptr, FALSE, FALSE, kEventName);
+    g_event = CreateEventW(ownerSa.get(), FALSE, FALSE, kEventName);
     if (!g_event) {
         closeHandles();
         return 0;

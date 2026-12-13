@@ -1,4 +1,5 @@
 #include "IpcServer.hpp"
+#include "platform/win32/Security.hpp"
 
 #include <windows.h>
 
@@ -51,9 +52,11 @@ void IpcServer::stop() {
 }
 
 void IpcServer::run() {
+    hw::security::OwnerSecurityAttributes ownerSa;
     while (WaitForSingleObject(m_impl->stopEvent, 0) == WAIT_TIMEOUT) {
         const HANDLE pipe = CreateNamedPipeW(kPipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                                            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, nullptr);
+                                             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                             PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, ownerSa.get());
         if (pipe == INVALID_HANDLE_VALUE)
             return;
 

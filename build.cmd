@@ -63,7 +63,7 @@ exit /b %errorlevel%
 echo [build] compiling hyprwin_api.dll
 g++ -std=c++20 -Wall -Wextra -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -shared -Isrc ^
     src\api\HyprwinApi.cpp ^
-    -o build\hyprwin_api.dll -Wl,--out-implib,build\libhyprwin_api.a
+    -o build\hyprwin_api.dll -ladvapi32 -Wl,--out-implib,build\libhyprwin_api.a
 if errorlevel 1 exit /b 1
 
 echo [build] compiling hyprwin.exe
@@ -72,7 +72,7 @@ g++ -std=c++20 -Wall -Wextra -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -muni
     src\core\DwindleLayout.cpp src\core\Layout.cpp src\core\MasterLayout.cpp ^
     src\core\MonocleLayout.cpp src\core\WidgetManifest.cpp ^
     src\platform\win32\ShellWindows.cpp ^
-    -o build\hyprwin.exe -ldwmapi -lshell32 -Lbuild -lhyprwin_api
+    -o build\hyprwin.exe -ldwmapi -lshell32 -ladvapi32 -Lbuild -lhyprwin_api
 if errorlevel 1 exit /b 1
 
 echo [build] compiling hyprshell.exe

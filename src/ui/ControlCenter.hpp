@@ -184,7 +184,7 @@ private:
 
     // --- Wi-Fi SSID via dynamic wlanapi.dll (no extra link lib needed) ---
     static std::wstring queryWifiSsid() {
-        HMODULE mod = LoadLibraryW(L"wlanapi.dll");
+        HMODULE mod = LoadLibraryExW(L"wlanapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!mod)
             return L"Red";
 
@@ -346,7 +346,7 @@ private:
         if (writeWmiBrightness(pct))
             return;
 
-        HMODULE mod = LoadLibraryW(L"dxva2.dll");
+        HMODULE mod = LoadLibraryExW(L"dxva2.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!mod)
             return;
         using FnCount = BOOL(WINAPI*)(HMONITOR, LPDWORD);
@@ -392,23 +392,41 @@ private:
         readWmiBrightness(brightness_);
     }
 
+    static std::wstring systemBinary(const wchar_t* name) {
+        wchar_t sysDir[MAX_PATH]{};
+        const UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+        if (n > 0 && n < MAX_PATH)
+            return std::wstring(sysDir, n) + L"\\" + name;
+        return name;
+    }
+
     void runPowerAction(int idx) {
         hide();
         if (idx == 0) {
             LockWorkStation();
         } else if (idx == 1) {
-            ExitWindowsEx(EWX_LOGOFF, 0);
+            if (MessageBoxW(nullptr, L"\u00bfCerrar la sesi\u00f3n actual de Windows?", L"Hyprwin",
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST) == IDYES)
+                ExitWindowsEx(EWX_LOGOFF, 0);
         } else if (idx == 2) {
-            if (HMODULE p = LoadLibraryW(L"powrprof.dll")) {
+            if (HMODULE p = LoadLibraryExW(L"powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
                 using FnSuspend = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
                 if (auto fn = reinterpret_cast<FnSuspend>(GetProcAddress(p, "SetSuspendState")))
                     fn(FALSE, FALSE, FALSE);
                 FreeLibrary(p);
             }
         } else if (idx == 3) {
-            ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE);
+            if (MessageBoxW(nullptr, L"\u00bfReiniciar el equipo ahora?", L"Hyprwin",
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST) == IDYES) {
+                const std::wstring exe = systemBinary(L"shutdown.exe");
+                ShellExecuteW(nullptr, L"open", exe.c_str(), L"/r /t 0", nullptr, SW_HIDE);
+            }
         } else if (idx == 4) {
-            ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE);
+            if (MessageBoxW(nullptr, L"\u00bfApagar el equipo ahora?", L"Hyprwin",
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST) == IDYES) {
+                const std::wstring exe = systemBinary(L"shutdown.exe");
+                ShellExecuteW(nullptr, L"open", exe.c_str(), L"/s /t 0", nullptr, SW_HIDE);
+            }
         }
     }
 
