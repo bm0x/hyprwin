@@ -38,6 +38,7 @@ struct Config {
     // so it is a deliberate opt-in (see docs/DESIGN.md, "Shell").
     bool                     shellHideTaskbar = false;
     bool                     shellHideDesktop = false;
+    bool                     shellShowGuide   = true;
 };
 
 // Parses a `category:key = value` configuration file.

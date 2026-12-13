@@ -1,4 +1,4 @@
-// hyprshell — the Hyprwin shell surface.
+﻿// hyprshell — the Hyprwin shell surface.
 //
 // A centered, always-on-top terminal-style panel that owns the desktop while
 // Hyprwin runs. It is the single place to configure the system, and with
@@ -12,8 +12,9 @@
 // updateConfigKeys, which the core picks up on its own reload poll. Nothing
 // here keeps state the core does not already own.
 //
-// Painted by hand with GDI into one double-buffered bitmap: no WebView2, no
-// extra runtime, one small process that wakes up twice a second.
+// Painted with Direct2D/DirectWrite through hw::ui::Gui: no WebView2, no
+// extra runtime, one small process that wakes up twice a second (and at 60 fps
+// only while something animates).
 
 #include <windows.h>
 #include <windowsx.h>
@@ -35,6 +36,10 @@
 #include <vector>
 
 #include "api/HyprwinApi.h"
+#include "ui/Gui.hpp"
+#include "ui/GuideCard.hpp"
+#include "ui/SearchOverlay.hpp"
+#include "ui/SettingsPanel.hpp"
 #include "core/Config.hpp"
 #include "core/WidgetManifest.hpp"
 #include "ipc/IpcClient.hpp"
@@ -49,11 +54,15 @@ namespace {
 constexpr wchar_t kWindowClass[] = L"HyprwinShellWindow";
 constexpr wchar_t kClockClass[]  = L"HyprwinClockWindow";
 constexpr wchar_t kMutexName[]   = L"Local\\hyprwin-shell-singleton";
-constexpr wchar_t kVersion[]     = L"0.2.0";
+constexpr wchar_t kVersion[]     = L"0.3.0";
 // Another process summoned the running shell (second launch, tray, hotkey).
 constexpr UINT kMsgSummon = WM_APP + 1;
 
-constexpr UINT    kTimerId      = 1;
+constexpr UINT    kTimerId         = 1;
+constexpr int     kHotKeySearchWin = 101;
+constexpr int     kHotKeySearchAlt = 102;
+constexpr UINT    kAnimTimerId  = 2; // 16 ms frames while something animates
+constexpr int     kShowAnim     = 9000;
 constexpr UINT    kTimerMs      = 500; // caret blink and clock
 constexpr int     kRefreshTicks = 4;   // IPC poll every 4th tick (~2 s)
 constexpr int     kHeaderHeight = 46;
@@ -65,11 +74,11 @@ constexpr int     kPad          = 24;
 constexpr int     kControlWidth = 230;
 constexpr std::size_t kMaxLog  = 300;
 
-enum class Section : int { Welcome = 0, Console, System, Layout, Theme, Widgets, View };
+enum class Section : int { Welcome = 0, Console, Settings, Widgets, View };
 
-constexpr std::array<Section, 7> kSections = {Section::Welcome, Section::Console, Section::System, Section::Layout,
-                                              Section::Theme,   Section::Widgets, Section::View};
-constexpr std::array<const wchar_t*, 7> kSectionNames = {L"WELCOME", L"CONSOLE", L"SYSTEM", L"LAYOUT", L"THEME", L"WIDGETS", L"VIEW"};
+constexpr std::array<Section, 5>        kSections     = {Section::Welcome, Section::Console, Section::Settings, Section::Widgets,
+                                                         Section::View};
+constexpr std::array<const wchar_t*, 5> kSectionNames = {L"WELCOME", L"CONSOLE", L"SETTINGS", L"WIDGETS", L"VIEW"};
 
 // Welcome and Console are text surfaces: the command input is live there and
 // there are no rows to navigate. The others are the settings menus.
@@ -156,14 +165,22 @@ HWND      g_clockWindow = nullptr;
 hw::Config g_config;
 hw::Theme  g_theme;
 
-HFONT g_font      = nullptr;
-HFONT g_fontBold  = nullptr;
-HFONT g_fontBrand = nullptr;
-HFONT g_fontClock = nullptr;
-int   g_dpi       = 96;
+struct Font {
+    float size;
+    bool  bold;
+};
+constexpr Font g_font{15, false};
+constexpr Font g_fontBold{15, true};
+constexpr Font g_fontBrand{19, true};
+constexpr Font g_fontClock{42, true};
+int            g_dpi = 96;
+bool           g_animTimer = false;
 
-std::map<COLORREF, HBRUSH> g_brushes;
-std::map<COLORREF, HPEN>   g_pens;
+hw::ui::Gui g_gui;      // main panel
+hw::ui::Gui g_clockGui; // desktop clock
+hw::ui::SearchOverlay g_search; // spotlight search overlay
+hw::ui::GuideCard     g_guide;  // compact semi-transparent shortcuts guide card
+hw::ui::SettingsPanel g_settingsPanel; // shared Settings panel (matches hyprwin-settings.exe)
 
 Snapshot                g_core;
 std::vector<WidgetEntry> g_widgets;
@@ -190,97 +207,57 @@ std::wstring g_date;
 
 // ------------------------------------------------------------------ colors
 
-COLORREF toColor(std::uint32_t color) {
-    return RGB(static_cast<int>((color >> 16) & 0xFF), static_cast<int>((color >> 8) & 0xFF), static_cast<int>(color & 0xFF));
-}
+using hw::ui::Color;
 
-COLORREF mix(COLORREF a, COLORREF b, double t) {
-    const auto channel = [a, b, t](int shift) -> DWORD {
-        const double v = static_cast<double>((a >> shift) & 0xFF) * (1.0 - t) + static_cast<double>((b >> shift) & 0xFF) * t;
-        return static_cast<DWORD>(std::clamp(static_cast<int>(v + 0.5), 0, 255)) << shift;
-    };
-    return channel(0) | channel(8) | channel(16);
-}
+Color mix(Color a, Color b, double t) { return hw::ui::mix(a, b, static_cast<float>(t)); }
 
-COLORREF themeBg() { return toColor(g_theme.bg); }
-COLORREF themeFg() { return toColor(g_theme.fg); }
-COLORREF themeAccent() { return toColor(g_theme.accent); }
+const hw::ui::Tokens& tk() { return g_gui.tk; }
+Color themeBg() { return tk().bgBase; }
+Color themeFg() { return tk().fgPrimary; }
+Color themeAccent() { return tk().accent; }
 
-// ------------------------------------------------------------------ gdi
+// ------------------------------------------------------------------ d2d
 
 int px(int logical) {
     return MulDiv(logical, g_dpi, 96);
 }
 
-HBRUSH brushFor(COLORREF color) {
-    if (const auto found = g_brushes.find(color); found != g_brushes.end())
-        return found->second;
+// Layout is RECT/pixel based; Gui draws in DIPs, so convert at the boundary.
+float dip(int pixels) { return static_cast<float>(pixels) * 96.f / static_cast<float>(g_dpi); }
 
-    const HBRUSH brush = CreateSolidBrush(color);
-    g_brushes.emplace(color, brush);
-    return brush;
+hw::ui::Rect toRect(const RECT& r) {
+    return {dip(r.left), dip(r.top), dip(r.right - r.left), dip(r.bottom - r.top)};
 }
 
-HPEN penFor(COLORREF color) {
-    if (const auto found = g_pens.find(color); found != g_pens.end())
-        return found->second;
-
-    const HPEN pen = CreatePen(PS_SOLID, 1, color);
-    g_pens.emplace(color, pen);
-    return pen;
+void fill(const RECT& rect, Color color) {
+    g_gui.fill(toRect(rect), color);
 }
 
-void fill(HDC dc, const RECT& rect, COLORREF color) {
-    FillRect(dc, &rect, brushFor(color));
+void box(const RECT& rect, Color color) {
+    g_gui.stroke(toRect(rect), color);
 }
 
-void box(HDC dc, const RECT& rect, COLORREF color) {
-    const HGDIOBJ previousPen   = SelectObject(dc, penFor(color));
-    const HGDIOBJ previousBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
-    SelectObject(dc, previousBrush);
-    SelectObject(dc, previousPen);
+// GDI's RoundRect radius is an ellipse diameter, hence the halving.
+void rounded(const RECT& rect, Color background, Color border, int radius) {
+    const float r = dip(radius) / 2.f;
+    g_gui.fill(toRect(rect), background, r);
+    g_gui.stroke(toRect(rect), border, r);
 }
 
-void rounded(HDC dc, const RECT& rect, COLORREF background, COLORREF border, int radius) {
-    const HGDIOBJ previousBrush = SelectObject(dc, brushFor(background));
-    const HGDIOBJ previousPen   = SelectObject(dc, penFor(border));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
-    SelectObject(dc, previousPen);
-    SelectObject(dc, previousBrush);
-}
-
-void text(HDC dc, const RECT& rect, const std::wstring& value, COLORREF color, HFONT font, UINT flags = DT_LEFT) {
+void text(const RECT& rect, const std::wstring& value, Color color, const Font& font, UINT flags = DT_LEFT) {
     if (value.empty())
         return;
-
-    const HGDIOBJ previousFont = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, color);
-
-    RECT area = rect;
-    DrawTextW(dc, value.c_str(), -1, &area, DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER | flags);
-    SelectObject(dc, previousFont);
+    const int align = (flags & DT_RIGHT) ? 2 : (flags & DT_CENTER) ? 1 : 0;
+    g_gui.text(toRect(rect), value, color, font.size, font.bold, align);
 }
 
-int textWidth(HDC dc, const std::wstring& value, HFONT font) {
-    if (value.empty())
-        return 0;
-
-    const HGDIOBJ previousFont = SelectObject(dc, font);
-    SIZE          size{};
-    GetTextExtentPoint32W(dc, value.c_str(), static_cast<int>(value.size()), &size);
-    SelectObject(dc, previousFont);
-    return size.cx;
+int textWidth(const std::wstring& value, const Font& font) {
+    return static_cast<int>(std::ceil(g_gui.textWidth(value, font.size, font.bold) * static_cast<float>(g_dpi) / 96.f));
 }
 
 // Monospace metrics are uniform, so a sample of ten M's is an exact cell size.
-int cellWidth(HDC dc, HFONT font) {
-    const HGDIOBJ previousFont = SelectObject(dc, font);
-    SIZE          size{};
-    GetTextExtentPoint32W(dc, L"MMMMMMMMMM", 10, &size);
-    SelectObject(dc, previousFont);
-    return std::max(1, static_cast<int>(size.cx) / 10);
+int cellWidth(const Font& font) {
+    return std::max(1, static_cast<int>(g_gui.cellWidth(font.size, font.bold) * static_cast<float>(g_dpi) / 96.f));
 }
 
 std::wstring widen(const std::string& value) {
@@ -328,8 +305,28 @@ void logf(LogKind kind, const char* format, ...) {
 
 // -------------------------------------------------------- config and core
 
+void updateTransparentClock(HWND hwnd);
+
+void applyShellDwmFrame() {
+    if (!g_window)
+        return;
+    const BOOL     dark   = TRUE;
+    const DWORD    round  = 2; // DWMWCP_ROUND
+    const COLORREF border = RGB((g_theme.accent >> 16) & 0xFF, (g_theme.accent >> 8) & 0xFF, g_theme.accent & 0xFF);
+    DwmSetWindowAttribute(g_window, 20, &dark, sizeof(dark));
+    DwmSetWindowAttribute(g_window, 33, &round, sizeof(round));
+    DwmSetWindowAttribute(g_window, 34, &border, sizeof(border));
+}
+
 void applyTheme() {
     g_theme = g_config.theme;
+    g_settingsPanel.config = g_config;
+    g_settingsPanel.syncFromConfig();
+    g_search.setTheme(g_theme);
+    g_guide.setTheme(g_theme);
+    applyShellDwmFrame();
+    if (g_clockWindow)
+        updateTransparentClock(g_clockWindow);
 }
 
 void writeKeys(const std::vector<std::pair<std::string, std::string>>& values) {
@@ -489,30 +486,7 @@ std::vector<Row> buildRows() {
     std::vector<Row> rows;
 
     switch (g_section) {
-        case Section::System:
-            rows.push_back({RowKind::Info, "Core", g_core.online ? "online " + g_core.version : "offline", A_NONE});
-            rows.push_back({RowKind::Toggle, "Tiling", g_core.tiling ? "ON" : "OFF", A_TILING});
-            rows.push_back({RowKind::Action, "Reload config", "Reload", A_RELOAD});
-            rows.push_back({RowKind::Action, "Open hyprwin.conf", "Open", A_OPEN_CONFIG});
-            rows.push_back({RowKind::Action, "Open settings panel (fallback)", "Open", A_OPEN_SETTINGS});
-            rows.push_back({RowKind::Action, "Quit Hyprwin", "Quit", A_QUIT});
-            break;
-        case Section::Layout:
-            rows.push_back({RowKind::Choice, "Layout", g_core.layout, A_LAYOUT});
-            rows.push_back({RowKind::Stepper, "Gaps in", std::to_string(g_core.gapsIn), A_GAPS_IN});
-            rows.push_back({RowKind::Stepper, "Gaps out", std::to_string(g_core.gapsOut), A_GAPS_OUT});
-            rows.push_back({RowKind::Stepper, "Master ratio", ratioText(g_core.mfact), A_MFACT});
-            rows.push_back({RowKind::Stepper, "Master count", std::to_string(g_core.mcount), A_MCOUNT});
-            rows.push_back({RowKind::Stepper, "Workspace", std::to_string(g_core.workspace), A_WORKSPACE});
-            break;
-        case Section::Theme:
-            rows.push_back({RowKind::Choice, "Preset", presetName(), A_PRESET});
-            rows.push_back({RowKind::Action, "Background", hw::formatColor(g_theme.bg), A_COLOR_BG});
-            rows.push_back({RowKind::Action, "Foreground", hw::formatColor(g_theme.fg), A_COLOR_FG});
-            rows.push_back({RowKind::Action, "Accent", hw::formatColor(g_theme.accent), A_COLOR_ACCENT});
-            rows.push_back({RowKind::Action, "Bar background", hw::formatColor(g_theme.barBg), A_COLOR_BAR_BG});
-            rows.push_back({RowKind::Action, "Bar foreground", hw::formatColor(g_theme.barFg), A_COLOR_BAR_FG});
-            rows.push_back({RowKind::Action, "Bar active", hw::formatColor(g_theme.barActive), A_COLOR_BAR_ACTIVE});
+        case Section::Settings:
             break;
         case Section::Widgets:
             rows.push_back({RowKind::Info, "Runtime host", "offline build", A_NONE});
@@ -540,6 +514,10 @@ std::vector<Row> buildRows() {
 }
 
 // ----------------------------------------------------------------actions
+
+COLORREF toColor(std::uint32_t color) {
+    return RGB(static_cast<int>((color >> 16) & 0xFF), static_cast<int>((color >> 8) & 0xFF), static_cast<int>(color & 0xFF));
+}
 
 bool pickColor(COLORREF& current) {
     static COLORREF custom[16]{};
@@ -913,7 +891,7 @@ void exec(const std::wstring& raw) {
     } else if (verb == "settings") {
         // The shell is the settings surface; the external panel is only the
         // fallback for when this shell cannot run at all.
-        selectSectionValue(Section::System);
+        selectSectionValue(Section::Settings);
         log(LogKind::Info, "settings live in SYSTEM / LAYOUT / THEME / WIDGETS / VIEW");
     } else if (verb == "welcome" || verb == "home") {
         selectSectionValue(Section::Welcome);
@@ -994,14 +972,14 @@ Panel computePanel(const RECT& client) {
     return panel;
 }
 
-std::vector<RECT> chipRects(HDC dc, const Panel& panel) {
+std::vector<RECT> chipRects(const Panel& panel) {
     std::vector<RECT> rects;
     int               x      = px(kPad);
     const int         top    = panel.chips.top + px(6);
     const int         bottom = top + px(kChipHeight);
 
     for (std::size_t i = 0; i < kSections.size(); ++i) {
-        const int width = textWidth(dc, kSectionNames[i], g_fontBold) + px(28);
+        const int width = textWidth(kSectionNames[i], g_fontBold) + px(28);
         rects.push_back({x, top, x + width, bottom});
         x += width + px(8);
     }
@@ -1045,127 +1023,125 @@ Control controlOf(const RECT& row) {
 
 // ----------------------------------------------------------------- paint
 
-void paintControl(HDC dc, const RECT& row, const Row& item, bool selected) {
+void paintControl(const RECT& row, const Row& item, bool selected) {
     const Control control = controlOf(row);
     const int     midY    = (row.top + row.bottom) / 2;
 
     switch (item.kind) {
         case RowKind::Info:
-            text(dc, control.full, widen(item.value), mix(themeBg(), themeFg(), 0.5), g_font, DT_RIGHT);
+            text(control.full, widen(item.value), tk().fgSecondary, g_font, DT_RIGHT);
             break;
         case RowKind::Toggle: {
             const bool     on     = item.value == "ON";
             const int      x      = control.full.right - px(74);
-            const COLORREF track  = on ? themeAccent() : mix(themeBg(), themeFg(), 0.2);
-            const COLORREF border = on ? themeAccent() : mix(themeBg(), themeFg(), 0.35);
+            const Color track  = on ? themeAccent() : mix(themeBg(), themeFg(), 0.2);
+            const Color border = on ? themeAccent() : mix(themeBg(), themeFg(), 0.35);
 
-            rounded(dc, {x, midY - px(8), x + px(26), midY + px(8)}, track, border, px(8));
+            rounded({x, midY - px(8), x + px(26), midY + px(8)}, track, border, px(8));
             const int knob = on ? x + px(13) : x + px(4);
-            fill(dc, {knob, midY - px(5), knob + px(10), midY + px(5)}, on ? themeBg() : mix(themeBg(), themeFg(), 0.6));
+            fill({knob, midY - px(5), knob + px(10), midY + px(5)}, on ? themeBg() : tk().fgSecondary);
 
-            text(dc, {x - px(52), row.top, x - px(8), row.bottom}, widen(item.value),
-                 on ? themeAccent() : mix(themeBg(), themeFg(), 0.55), g_fontBold, DT_RIGHT);
+            text({x - px(52), row.top, x - px(8), row.bottom}, widen(item.value),
+                 on ? themeAccent() : tk().fgSecondary, g_fontBold, DT_RIGHT);
             break;
         }
         case RowKind::Stepper: {
-            const COLORREF border  = selected ? themeAccent() : mix(themeBg(), themeFg(), 0.28);
-            const COLORREF surface = mix(themeBg(), themeFg(), 0.08);
+            const Color border  = selected ? themeAccent() : mix(themeBg(), themeFg(), 0.28);
+            const Color surface = tk().bgElevated;
 
-            rounded(dc, control.left, surface, border, px(5));
-            rounded(dc, control.right, surface, border, px(5));
-            text(dc, control.left, L"\x2212", themeFg(), g_fontBold, DT_CENTER);
-            text(dc, control.right, L"+", themeFg(), g_fontBold, DT_CENTER);
+            rounded(control.left, surface, border, px(5));
+            rounded(control.right, surface, border, px(5));
+            text(control.left, L"\x2212", themeFg(), g_fontBold, DT_CENTER);
+            text(control.right, L"+", themeFg(), g_fontBold, DT_CENTER);
 
-            text(dc, {control.left.right, row.top, control.right.left, row.bottom}, widen(item.value), themeFg(), g_font, DT_CENTER);
+            text({control.left.right, row.top, control.right.left, row.bottom}, widen(item.value), themeFg(), g_font, DT_CENTER);
             break;
         }
         case RowKind::Choice: {
-            const COLORREF arrow = selected ? themeAccent() : mix(themeBg(), themeFg(), 0.6);
+            const Color arrow = selected ? themeAccent() : tk().fgSecondary;
 
-            text(dc, {control.full.left, row.top, control.full.left + px(22), row.bottom}, L"\x2039", arrow, g_fontBold, DT_CENTER);
-            text(dc, {control.full.right - px(22), row.top, control.full.right, row.bottom}, L"\x203A", arrow, g_fontBold, DT_CENTER);
-            text(dc, {control.full.left + px(22), row.top, control.full.right - px(22), row.bottom}, widen(item.value), themeFg(),
+            text({control.full.left, row.top, control.full.left + px(22), row.bottom}, L"\x2039", arrow, g_fontBold, DT_CENTER);
+            text({control.full.right - px(22), row.top, control.full.right, row.bottom}, L"\x203A", arrow, g_fontBold, DT_CENTER);
+            text({control.full.left + px(22), row.top, control.full.right - px(22), row.bottom}, widen(item.value), themeFg(),
                  g_font, DT_CENTER);
             break;
         }
         case RowKind::Action: {
             const std::wstring label = widen(item.value.empty() ? "Enter" : item.value);
-            const int          width = textWidth(dc, label, g_font) + px(26);
+            const int          width = textWidth(label, g_font) + px(26);
             const RECT         button{control.full.right - width, row.top + px(4), control.full.right, row.bottom - px(4)};
 
-            rounded(dc, button, selected ? themeAccent() : mix(themeBg(), themeFg(), 0.1),
+            rounded(button, selected ? themeAccent() : tk().bgElevated,
                     selected ? themeAccent() : mix(themeBg(), themeFg(), 0.32), px(5));
-            text(dc, button, label, selected ? themeBg() : mix(themeBg(), themeFg(), 0.8), g_font, DT_CENTER);
+            text(button, label, selected ? themeBg() : tk().fgSecondary, g_font, DT_CENTER);
             break;
         }
     }
 }
 
-void paintHeader(HDC dc, const RECT& client, const Panel& panel) {
+void paintHeader(const RECT& client, const Panel& panel) {
     const int pad = px(kPad);
 
-    fill(dc, panel.header, mix(themeBg(), themeFg(), 0.05));
-    fill(dc, {0, panel.header.bottom - px(2), client.right, panel.header.bottom}, themeAccent());
+    fill(panel.header, tk().bgSurface);
+    fill({0, panel.header.bottom - px(2), client.right, panel.header.bottom}, themeAccent());
 
-    text(dc, {pad, 0, pad + px(220), panel.header.bottom}, L"HYPRWIN//SHELL", themeFg(), g_fontBrand);
-    text(dc, {pad + px(158), 0, pad + px(260), panel.header.bottom}, L"v" + std::wstring(kVersion),
-         mix(themeBg(), themeFg(), 0.5), g_font);
+    const int brandW = textWidth(L"HYPRWIN//SHELL", g_fontBrand);
+    text({pad, 0, pad + brandW + px(8), panel.header.bottom}, L"HYPRWIN//SHELL", themeFg(), g_fontBrand);
+    text({pad + brandW + px(14), 0, pad + brandW + px(120), panel.header.bottom}, L"v" + std::wstring(kVersion),
+         tk().fgSecondary, g_font);
 
     // Status cluster, right to left: clock, workspace, layout, core state.
     int x = client.right - px(56);
 
-    const auto drawRight = [&](const std::wstring& value, HFONT font, COLORREF color, int gap) {
-        const int width = textWidth(dc, value, font);
-        text(dc, {x - width, 0, x, panel.header.bottom}, value, color, font, DT_RIGHT);
+    const auto drawRight = [&](const std::wstring& value, const Font& font, Color color, int gap) {
+        const int width = textWidth(value, font);
+        text({x - width, 0, x, panel.header.bottom}, value, color, font, DT_RIGHT);
         x -= width + px(gap);
     };
 
     if (!g_clock.empty())
-        drawRight(widen(g_clock), g_font, mix(themeBg(), themeFg(), 0.65), 18);
-    drawRight(L"ws " + std::to_wstring(g_core.workspace), g_font, mix(themeBg(), themeFg(), 0.65), 18);
+        drawRight(widen(g_clock), g_font, tk().fgSecondary, 18);
+    drawRight(L"ws " + std::to_wstring(g_core.workspace), g_font, tk().fgSecondary, 18);
     drawRight(widen(g_core.layout), g_fontBold, themeAccent(), 18);
 
     const std::wstring state = g_core.online ? L"core online" : L"core offline";
-    const int          width = textWidth(dc, state, g_font);
+    const int          width = textWidth(state, g_font);
     const int          dotX  = x - width - px(14);
-    fill(dc, {dotX, (panel.header.bottom - px(10)) / 2, dotX + px(8), (panel.header.bottom + px(10)) / 2},
-         g_core.online ? RGB(0x9E, 0xCE, 0x6A) : RGB(0xF7, 0x76, 0x8E));
-    text(dc, {x - width, 0, x, panel.header.bottom}, state, mix(themeBg(), themeFg(), 0.65), g_font, DT_RIGHT);
+    fill({dotX, (panel.header.bottom - px(10)) / 2, dotX + px(8), (panel.header.bottom + px(10)) / 2},
+         g_core.online ? tk().ok : tk().error);
+    text({x - width, 0, x, panel.header.bottom}, state, tk().fgSecondary, g_font, DT_RIGHT);
 
     const RECT closeBox{client.right - px(44), 0, client.right, panel.header.bottom};
-    if (g_hoverClose) {
-        fill(dc, closeBox, mix(themeBg(), themeFg(), 0.14));
-        const HGDIOBJ previousPen = SelectObject(dc, penFor(themeFg()));
-        MoveToEx(dc, closeBox.left + px(17), px(17), nullptr);
-        LineTo(dc, closeBox.right - px(17), panel.header.bottom - px(17));
-        MoveToEx(dc, closeBox.right - px(17), px(17), nullptr);
-        LineTo(dc, closeBox.left + px(17), panel.header.bottom - px(17));
-        SelectObject(dc, previousPen);
+    const float hot = g_gui.anim(100, g_hoverClose ? 1.f : 0.f);
+    if (hot > 0.f) {
+        g_gui.fill(toRect(closeBox), hw::ui::withAlpha(tk().fgPrimary, 0.14f * hot));
+        const float cx = dip((closeBox.left + closeBox.right) / 2), cy = dip(panel.header.bottom / 2), d = dip(px(7));
+        g_gui.line(cx - d, cy - d, cx + d, cy + d, themeFg(), 1.5f);
+        g_gui.line(cx + d, cy - d, cx - d, cy + d, themeFg(), 1.5f);
     }
 }
 
-void paintChips(HDC dc, const Panel& panel) {
-    const std::vector<RECT> rects = chipRects(dc, panel);
+void paintChips(const Panel& panel) {
+    const std::vector<RECT> rects = chipRects(panel);
 
     for (std::size_t i = 0; i < rects.size(); ++i) {
         const bool active = kSections[i] == g_section;
-        const bool hover  = static_cast<int>(i) == g_hoverChip;
+        const float hover = g_gui.anim(200 + static_cast<int>(i), static_cast<int>(i) == g_hoverChip ? 1.f : 0.f);
+        const float act   = g_gui.anim(220 + static_cast<int>(i), active ? 1.f : 0.f);
         const RECT rect   = rects[i];
 
-        const COLORREF background =
-            active ? themeAccent() : hover ? mix(themeBg(), themeFg(), 0.16) : mix(themeBg(), themeFg(), 0.07);
-        const COLORREF border = active ? themeAccent() : hover ? themeAccent() : mix(themeBg(), themeFg(), 0.24);
-        const COLORREF label  = active ? themeBg() : hover ? themeFg() : mix(themeBg(), themeFg(), 0.62);
-
-        rounded(dc, rect, background, border, px(6));
-        text(dc, rect, kSectionNames[i], label, g_fontBold, DT_CENTER);
+        const Color background = mix(mix(tk().bgSurface, tk().bgElevated, hover), themeAccent(), act);
+        const Color border     = mix(mix(tk().borderSubtle, themeAccent(), hover), themeAccent(), act);
+        const Color label      = mix(mix(tk().fgSecondary, themeFg(), hover), tk().accentFg, act);
+        rounded(rect, background, border, px(12));
+        text(rect, kSectionNames[i], label, g_fontBold, DT_CENTER);
     }
 }
 
 // The landing surface: what the system is, what can be done and how to start.
 // It is deliberately not a settings page: the menus above configure things,
 // this page only explains them.
-void paintWelcome(HDC dc, const Panel& panel) {
+void paintWelcome(const Panel& panel) {
     const RECT area  = panel.body;
     const int  pad   = px(kPad);
     const int  left  = area.left + pad;
@@ -1173,25 +1149,25 @@ void paintWelcome(HDC dc, const Panel& panel) {
 
     int y = area.top + pad;
 
-    text(dc, {left, y, right, y + px(44)}, L"HYPRWIN", themeAccent(), g_fontBrand);
+    text({left, y, right, y + px(44)}, L"HYPRWIN", themeAccent(), g_fontBrand);
     y += px(42);
-    text(dc, {left, y, right, y + px(22)}, L"your desktop shell \x2014 windows, workspaces and settings in one place",
-         mix(themeBg(), themeFg(), 0.7), g_font);
+    text({left, y, right, y + px(22)}, L"your desktop shell \x2014 windows, workspaces and settings in one place",
+         tk().fgSecondary, g_font);
     y += px(30);
 
     const std::wstring status = g_core.online ? widen("core " + g_core.version + " online") : std::wstring(L"core offline \x2014 start hyprwin.exe");
-    text(dc, {left, y, right, y + px(22)}, status, g_core.online ? RGB(0x9E, 0xCE, 0x6A) : RGB(0xF7, 0x76, 0x8E), g_font);
+    text({left, y, right, y + px(22)}, status, g_core.online ? tk().ok : tk().error, g_font);
     y += px(26);
 
     const auto heading = [&](const wchar_t* label) {
         y += px(10);
-        text(dc, {left, y, right, y + px(20)}, label, mix(themeBg(), themeFg(), 0.45), g_fontBold);
+        text({left, y, right, y + px(20)}, label, tk().fgDisabled, g_fontBold);
         y += px(24);
     };
 
     const auto line = [&](const wchar_t* key, const wchar_t* detail) {
-        text(dc, {left, y, left + px(230), y + px(22)}, key, themeAccent(), g_fontBold);
-        text(dc, {left + px(240), y, right, y + px(22)}, detail, mix(themeBg(), themeFg(), 0.78), g_font);
+        text({left, y, left + px(230), y + px(22)}, key, themeAccent(), g_fontBold);
+        text({left + px(240), y, right, y + px(22)}, detail, tk().fgSecondary, g_font);
         y += px(22);
     };
 
@@ -1210,15 +1186,15 @@ void paintWelcome(HDC dc, const Panel& panel) {
     line(L"Esc", L"hide \x2014 the panel returns when the desktop is focused");
 
     heading(L"START HERE");
-    text(dc, {left, y, right, y + px(22)}, L"type a command below, or open a menu above: SYSTEM, LAYOUT, THEME, WIDGETS, VIEW.",
-         mix(themeBg(), themeFg(), 0.6), g_font);
+    text({left, y, right, y + px(22)}, L"type a command below, or open a menu above: SYSTEM, LAYOUT, THEME, WIDGETS, VIEW.",
+         tk().fgSecondary, g_font);
 }
 
-void paintConsole(HDC dc, const Panel& panel) {
+void paintConsole(const Panel& panel) {
     const RECT area = panel.body;
     const int  pad  = px(kPad);
 
-    const int columns = std::max(20, static_cast<int>(area.right - area.left - pad * 2) / cellWidth(dc, g_font));
+    const int columns = std::max(20, static_cast<int>(area.right - area.left - pad * 2) / cellWidth(g_font));
     const int lineH   = px(19);
 
     // Greedy wrap: the font is monospaced, so a character count is exact.
@@ -1248,26 +1224,26 @@ void paintConsole(HDC dc, const Panel& panel) {
         const LogKind    kind  = lines[static_cast<std::size_t>(i)].first;
         const std::wstring& value = lines[static_cast<std::size_t>(i)].second;
 
-        COLORREF color = mix(themeBg(), themeFg(), 0.72);
+        Color color = tk().fgSecondary;
         switch (kind) {
-            case LogKind::Ok: color = RGB(0x9E, 0xCE, 0x6A); break;
-            case LogKind::Err: color = RGB(0xF7, 0x76, 0x8E); break;
+            case LogKind::Ok: color = tk().ok; break;
+            case LogKind::Err: color = tk().error; break;
             case LogKind::Cmd: color = themeAccent(); break;
-            case LogKind::Info: color = mix(themeBg(), themeFg(), 0.7); break;
+            case LogKind::Info: color = tk().fgSecondary; break;
         }
 
-        text(dc, {pad, y, area.right - pad, y + lineH}, value, color, g_font);
+        text({pad, y, area.right - pad, y + lineH}, value, color, g_font);
         y += lineH;
     }
 }
 
-void paintRows(HDC dc, const Panel& panel) {
+void paintRows(const Panel& panel) {
     const std::vector<Row>  rows  = buildRows();
     const std::vector<RECT> rects = rowRects(panel, rows.size());
 
     // A hairline marks the column header area; the section itself is already
     // spelled out by the active chip.
-    fill(dc, {px(kPad), panel.body.top + px(16), clientRect().right - px(kPad), panel.body.top + px(17)},
+    fill({px(kPad), panel.body.top + px(16), clientRect().right - px(kPad), panel.body.top + px(17)},
          mix(themeBg(), themeFg(), 0.18));
 
     for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -1278,96 +1254,93 @@ void paintRows(HDC dc, const Panel& panel) {
         const bool selected = static_cast<int>(i) == g_selected;
         const bool hovered  = static_cast<int>(i) == g_hoverRow;
 
+        const float hot = g_gui.anim(300 + static_cast<int>(i), hovered ? 1.f : 0.f);
+        const float sel = g_gui.anim(400 + static_cast<int>(i), selected ? 1.f : 0.f);
+        fill(rect, mix(mix(themeBg(), tk().bgSurface, hot), tk().bgElevated, sel));
         if (selected)
-            fill(dc, rect, mix(themeBg(), themeFg(), 0.1));
-        else if (hovered)
-            fill(dc, rect, mix(themeBg(), themeFg(), 0.05));
+            fill({rect.left, rect.top, rect.left + px(3), rect.bottom}, themeAccent());
 
-        if (selected)
-            fill(dc, {rect.left, rect.top, rect.left + px(3), rect.bottom}, themeAccent());
+        text({rect.left + px(14), rect.top, rect.right - px(kControlWidth) - px(20), rect.bottom}, widen(rows[i].label),
+             selected ? themeFg() : tk().fgSecondary, g_font);
 
-        text(dc, {rect.left + px(14), rect.top, rect.right - px(kControlWidth) - px(20), rect.bottom}, widen(rows[i].label),
-             selected ? themeFg() : mix(themeBg(), themeFg(), 0.8), g_font);
-
-        paintControl(dc, rect, rows[i], selected);
+        paintControl(rect, rows[i], selected);
     }
 }
 
-void paintInput(HDC dc, const Panel& panel) {
+void paintInput(const Panel& panel) {
     const int pad = px(kPad);
 
-    fill(dc, panel.input, mix(themeBg(), themeFg(), 0.05));
-    fill(dc, {0, panel.input.top, clientRect().right, panel.input.top + px(1)}, mix(themeBg(), themeFg(), 0.24));
+    fill(panel.input, tk().bgSurface);
+    fill({0, panel.input.top, clientRect().right, panel.input.top + px(1)}, mix(themeBg(), themeFg(), 0.24));
 
-    text(dc, {pad, panel.input.top, pad + px(18), panel.input.bottom}, L">", themeAccent(), g_fontBold);
+    text({pad, panel.input.top, pad + px(18), panel.input.bottom}, L">", themeAccent(), g_fontBold);
 
     const int textX = pad + px(22);
-    text(dc, {textX, panel.input.top, clientRect().right - px(kPad), panel.input.bottom}, g_input, themeFg(), g_font);
+    text({textX, panel.input.top, clientRect().right - px(kPad), panel.input.bottom}, g_input, themeFg(), g_font);
 
     if (g_caretOn) {
-        const int caretX = textX + textWidth(dc, g_input.substr(0, g_caret), g_font);
+        const int caretX = textX + textWidth(g_input.substr(0, g_caret), g_font);
         const int midY    = (panel.input.top + panel.input.bottom) / 2;
-        fill(dc, {caretX, midY - px(9), caretX + px(2), midY + px(9)}, themeAccent());
+        fill({caretX, midY - px(9), caretX + px(2), midY + px(9)}, themeAccent());
     }
 
     const std::wstring hint = L"Esc hide  \x2502  Ctrl+Alt+S show  \x2502  Tab completes";
-    text(dc, {clientRect().right - px(kPad) - px(420), panel.input.top, clientRect().right - px(kPad), panel.input.bottom}, hint,
-         mix(themeBg(), themeFg(), 0.45), g_font, DT_RIGHT);
+    text({clientRect().right - px(kPad) - px(420), panel.input.top, clientRect().right - px(kPad), panel.input.bottom}, hint,
+         tk().fgDisabled, g_font, DT_RIGHT);
 }
 
 void paint(HWND hwnd) {
     PAINTSTRUCT ps{};
-    const HDC   dc = BeginPaint(hwnd, &ps);
+    BeginPaint(hwnd, &ps);
 
     RECT client{};
     GetClientRect(hwnd, &client);
-    if (client.right <= 0 || client.bottom <= 0) {
-        EndPaint(hwnd, &ps);
-        return;
-    }
+    if (client.right > 0 && client.bottom > 0 && g_gui.begin()) {
+        g_gui.tk = hw::ui::tokensFromTheme(g_theme);
+        const Panel panel = computePanel(client);
 
-    static HDC     memDc     = nullptr;
-    static HBITMAP memBmp    = nullptr;
-    static HGDIOBJ memOld    = nullptr;
-    static int     memWidth  = 0;
-    static int     memHeight = 0;
+        // Show animation: content slides up a few DIPs while it fades in from the
+        // background color. Instant when animations are reduced.
+        const float shown = g_gui.anim(kShowAnim, 1.f);
+        g_gui.translate(0, (1.f - shown) * 10.f);
 
-    if (!memDc || memWidth != client.right || memHeight != client.bottom) {
-        if (memDc) {
-            SelectObject(memDc, memOld);
-            DeleteObject(memBmp);
-            DeleteDC(memDc);
+        paintHeader(client, panel);
+        paintChips(panel);
+
+        g_gui.pushClip(toRect(panel.body));
+        if (g_section == Section::Welcome)
+            paintWelcome(panel);
+        else if (g_section == Section::Console)
+            paintConsole(panel);
+        else if (g_section == Section::Settings) {
+            hw::ui::Rect area = toRect(panel.body);
+            area.x += 12.f;
+            area.y += 8.f;
+            area.w -= 24.f;
+            area.h -= 16.f;
+            g_settingsPanel.draw(g_gui, hwnd, area, 5000);
+        } else
+            paintRows(panel);
+        g_gui.popClip();
+
+        paintInput(panel);
+        g_gui.resetTransform();
+        if (shown < 1.f)
+            g_gui.fill({0, 0, g_gui.width(), g_gui.height()}, hw::ui::withAlpha(tk().bgBase, 1.f - shown));
+        box(client, tk().borderSubtle);
+
+        const bool again = g_gui.end();
+        if (again && !g_animTimer) {
+            SetTimer(hwnd, kAnimTimerId, 16, nullptr);
+            g_animTimer = true;
+        } else if (!again && g_animTimer) {
+            KillTimer(hwnd, kAnimTimerId);
+            g_animTimer = false;
         }
-        memDc      = CreateCompatibleDC(dc);
-        memBmp     = CreateCompatibleBitmap(dc, client.right, client.bottom);
-        memOld     = SelectObject(memDc, memBmp);
-        memWidth   = client.right;
-        memHeight  = client.bottom;
     }
 
-    const Panel panel = computePanel(client);
-
-    fill(memDc, client, themeBg());
-    paintHeader(memDc, client, panel);
-    paintChips(memDc, panel);
-
-    const int saved = SaveDC(memDc);
-    IntersectClipRect(memDc, panel.body.left, panel.body.top, panel.body.right, panel.body.bottom);
-    if (g_section == Section::Welcome)
-        paintWelcome(memDc, panel);
-    else if (g_section == Section::Console)
-        paintConsole(memDc, panel);
-    else
-        paintRows(memDc, panel);
-    RestoreDC(memDc, saved);
-
-    paintInput(memDc, panel);
-    box(memDc, client, mix(themeBg(), themeFg(), 0.28));
-
-    BitBlt(dc, 0, 0, client.right, client.bottom, memDc, 0, 0, SRCCOPY);
     EndPaint(hwnd, &ps);
 }
-
 void invalidate() {
     InvalidateRect(g_window, nullptr, FALSE);
 }
@@ -1382,31 +1355,106 @@ void invalidateHeader() {
     InvalidateRect(g_window, &panel.header, FALSE);
 }
 
-void paintClock(HWND hwnd) {
-    PAINTSTRUCT ps{};
-    const HDC   dc = BeginPaint(hwnd, &ps);
-
-    RECT client{};
-    GetClientRect(hwnd, &client);
-    if (client.right <= 0 || client.bottom <= 0) {
-        EndPaint(hwnd, &ps);
+// Renders the desktop clock onto a 32-bit premultiplied DIB with Direct2D /
+// DirectWrite and presents it via UpdateLayeredWindow so the background is
+// completely transparent (no opaque square box).
+void updateTransparentClock(HWND hwnd) {
+    if (!hwnd || !g_clockGui.d2d() || !g_clockGui.dwrite())
         return;
+
+    RECT wr{};
+    GetWindowRect(hwnd, &wr);
+    const int w = wr.right - wr.left;
+    const int h = wr.bottom - wr.top;
+    if (w <= 0 || h <= 0)
+        return;
+
+    const float dpi   = static_cast<float>(GetDpiForWindow(hwnd));
+    const float scale = dpi / 96.f;
+    const float dw    = w / scale;
+    const float dh    = h / scale;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = w;
+    bmi.bmiHeader.biHeight      = -h; // top-down
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void*   bits   = nullptr;
+    HDC     screen = GetDC(nullptr);
+    HDC     memDC  = CreateCompatibleDC(screen);
+    HBITMAP dib    = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ oldBmp = SelectObject(memDC, dib);
+
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi, dpi);
+
+    hw::ui::ComPtr<ID2D1DCRenderTarget> dcRt;
+    if (SUCCEEDED(g_clockGui.d2d()->CreateDCRenderTarget(&props, dcRt.put()))) {
+        const RECT bindRect{0, 0, w, h};
+        if (SUCCEEDED(dcRt->BindDC(memDC, &bindRect))) {
+            dcRt->BeginDraw();
+            dcRt->Clear(D2D1::ColorF(0, 0, 0, 0)); // 100% transparent
+
+            const auto tkc = hw::ui::tokensFromTheme(g_theme);
+            auto toD2D = [](hw::ui::Color c) { return D2D1_COLOR_F{c.r, c.g, c.b, c.a}; };
+
+            hw::ui::ComPtr<ID2D1SolidColorBrush> brush;
+            dcRt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), brush.put());
+
+            auto drawText = [&](const std::wstring& s, float size, bool bold, hw::ui::Color col, D2D1_RECT_F r) {
+                hw::ui::ComPtr<IDWriteTextFormat> fmt;
+                if (FAILED(g_clockGui.dwrite()->CreateTextFormat(g_clockGui.fontName().c_str(), g_clockGui.bundledFonts(),
+                                                                 bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_REGULAR,
+                                                                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"es-ES",
+                                                                 fmt.put())))
+                    return;
+                fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+                // Subtle drop shadow for legibility on any wallpaper
+                brush->SetColor(D2D1_COLOR_F{0.f, 0.f, 0.f, 0.55f});
+                D2D1_RECT_F sr{r.left + 1.5f, r.top + 2.f, r.right + 1.5f, r.bottom + 2.f};
+                dcRt->DrawText(s.c_str(), static_cast<UINT32>(s.size()), fmt.p, sr, brush.p, D2D1_DRAW_TEXT_OPTIONS_NONE);
+
+                brush->SetColor(toD2D(col));
+                dcRt->DrawText(s.c_str(), static_cast<UINT32>(s.size()), fmt.p, r, brush.p, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            };
+
+            drawText(widen(g_clock), 52.f, true, tkc.fgPrimary, {8.f, 4.f, dw - 12.f, 68.f});
+            // Thin accent hairline separating time and date
+            brush->SetColor(toD2D(hw::ui::withAlpha(tkc.accent, 0.75f)));
+            dcRt->FillRoundedRectangle(D2D1::RoundedRect({dw - 96.f, 70.f, dw - 12.f, 72.5f}, 1.25f, 1.25f), brush.p);
+            drawText(g_date, 14.5f, false, tkc.fgPrimary, {8.f, 76.f, dw - 12.f, dh - 6.f});
+
+            dcRt->EndDraw();
+        }
     }
 
-    const RECT card = {0, 0, client.right - 1, client.bottom - 1};
-    rounded(dc, card, themeBg(), mix(themeBg(), themeFg(), 0.18), px(10));
-    fill(dc, {px(1), px(16), px(4), client.bottom - px(16)}, themeAccent());
+    POINT         ptSrc{0, 0};
+    SIZE          sz{w, h};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(hwnd, screen, nullptr, &sz, memDC, &ptSrc, 0, &blend, ULW_ALPHA);
 
-    text(dc, {px(20), px(10), client.right - px(14), px(62)}, widen(g_clock), themeFg(), g_fontClock);
-    text(dc, {px(20), px(62), client.right - px(14), client.bottom - px(12)}, g_date, mix(themeBg(), themeFg(), 0.62), g_fontBold);
-
-    EndPaint(hwnd, &ps);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(dib);
+    DeleteDC(memDC);
+    ReleaseDC(nullptr, screen);
 }
 
 LRESULT CALLBACK clockWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
         case WM_ERASEBKGND: return 1;
-        case WM_PAINT: paintClock(hwnd); return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            updateTransparentClock(hwnd);
+            return 0;
+        }
         case WM_NCHITTEST: return HTTRANSPARENT;
         default: break;
     }
@@ -1417,9 +1465,14 @@ LRESULT CALLBACK clockWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 // only one is visible at a time. The clock appears when the panel is hidden,
 // so an empty desktop is never just a wallpaper.
 void setShellShown(bool shown) {
+    if (shown && !IsWindowVisible(g_window)) {
+        g_gui.setAnim(kShowAnim, 0.f);
+        InvalidateRect(g_window, nullptr, FALSE);
+    }
     ShowWindow(g_window, shown ? SW_SHOW : SW_HIDE);
     if (g_clockWindow)
         ShowWindow(g_clockWindow, shown ? SW_HIDE : SW_SHOWNOACTIVATE);
+    g_guide.setVisible(!shown);
 }
 
 void refreshClock() {
@@ -1429,23 +1482,35 @@ void refreshClock() {
     char buffer[8]{};
     std::snprintf(buffer, sizeof(buffer), "%02d:%02d", static_cast<int>(time.wHour), static_cast<int>(time.wMinute));
 
-    static const wchar_t* const kWeekdays[] = {L"Sunday", L"Monday", L"Tuesday", L"Wednesday", L"Thursday", L"Friday", L"Saturday"};
-    static const wchar_t* const kMonths[]   = {L"January", L"February", L"March",     L"April",   L"May",      L"June",
-                                              L"July",    L"August",   L"September", L"October", L"November", L"December"};
+    // Format date using the system locale (avoids MinGW's narrow %s trap in swprintf).
+    wchar_t dateBuf[128]{};
+    std::wstring date;
+    if (GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_LONGDATE, &time, nullptr, dateBuf, static_cast<int>(std::size(dateBuf)), nullptr) > 0) {
+        date = dateBuf;
+        if (!date.empty())
+            date[0] = static_cast<wchar_t>(std::towupper(date[0]));
+    } else {
+        static const wchar_t* const kWeekdays[] = {L"Domingo", L"Lunes", L"Martes", L"Mi\u00e9rcoles", L"Jueves", L"Viernes", L"S\u00e1bado"};
+        static const wchar_t* const kMonths[]   = {L"enero", L"febrero", L"marzo", L"abril", L"mayo", L"junio",
+                                                  L"julio", L"agosto", L"septiembre", L"octubre", L"noviembre", L"diciembre"};
+        date = std::wstring(kWeekdays[time.wDayOfWeek]) + L", " + std::to_wstring(time.wDay) + L" de " +
+               kMonths[time.wMonth - 1] + L" de " + std::to_wstring(time.wYear);
+    }
 
-    wchar_t date[64]{};
-    std::swprintf(date, std::size(date), L"%s, %s %d", kWeekdays[time.wDayOfWeek], kMonths[time.wMonth - 1], static_cast<int>(time.wDay));
-
+    bool clockChanged = false;
     if (g_clock != buffer) {
         g_clock = buffer;
         invalidateHeader();
+        clockChanged = true;
     }
 
     if (g_date != date) {
         g_date = date;
-        if (g_clockWindow)
-            InvalidateRect(g_clockWindow, nullptr, FALSE);
+        clockChanged = true;
     }
+
+    if (clockChanged && g_clockWindow)
+        updateTransparentClock(g_clockWindow);
 }
 
 void welcome() {
@@ -1483,8 +1548,8 @@ int rowAt(POINT point) {
     return -1;
 }
 
-int chipAt(HDC dc, POINT point) {
-    const std::vector<RECT> rects = chipRects(dc, computePanel(clientRect()));
+int chipAt(POINT point) {
+    const std::vector<RECT> rects = chipRects(computePanel(clientRect()));
     for (std::size_t i = 0; i < rects.size(); ++i) {
         if (inside(rects[i], point))
             return static_cast<int>(i);
@@ -1504,6 +1569,8 @@ void selectSection(int index) {
     g_section  = kSections[static_cast<std::size_t>(index)];
     g_selected = 0;
     g_hoverRow = -1;
+    if (g_section == Section::Settings)
+        g_settingsPanel.load(true);
     invalidate();
 }
 
@@ -1526,7 +1593,7 @@ void activate(int index, int delta) {
     invalidate();
 }
 
-void click(HDC dc, POINT point) {
+void click(POINT point) {
     if (inside(closeRect(), point)) {
         // The shell owns the screen: hiding is not quitting. Ctrl+Alt+S or
         // the tray bring it back, `quit` is the only way out.
@@ -1534,7 +1601,7 @@ void click(HDC dc, POINT point) {
         return;
     }
 
-    if (const int chip = chipAt(dc, point); chip >= 0) {
+    if (const int chip = chipAt(point); chip >= 0) {
         selectSection(chip);
         return;
     }
@@ -1601,7 +1668,7 @@ void keyDown(WPARAM key) {
 
     switch (key) {
         case VK_ESCAPE:
-            if (g_input.empty()) {
+            if (g_section == Section::Settings || g_input.empty()) {
                 setShellShown(false);
             } else {
                 g_input.clear();
@@ -1669,33 +1736,16 @@ void charInput(WPARAM value) {
 
 // ------------------------------------------------------------ window proc
 
-void createFonts() {
-    if (g_font)
-        DeleteObject(g_font);
-    if (g_fontBold)
-        DeleteObject(g_fontBold);
-    if (g_fontBrand)
-        DeleteObject(g_fontBrand);
-    if (g_fontClock)
-        DeleteObject(g_fontClock);
-
-    const int body  = px(15);
-    const int brand = px(19);
-    const int clock = px(42);
-
-    g_font      = CreateFontW(-body, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Consolas");
-    g_fontBold  = CreateFontW(-body, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Consolas");
-    g_fontBrand = CreateFontW(-brand, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Consolas");
-    g_fontClock = CreateFontW(-clock, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Consolas");
-}
-
 LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
         case WM_CREATE:
+            if (!g_gui.init(hwnd))
+                return -1;
+            {
+                BOOL animations = TRUE;
+                SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+                g_gui.reduceMotion = !animations;
+            }
             SetTimer(hwnd, kTimerId, kTimerMs, nullptr);
             g_config = hw::loadConfig(L"hyprwin.conf");
             applyTheme();
@@ -1706,9 +1756,12 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: paint(hwnd); return 0;
+        case WM_SIZE:
+            g_gui.resize();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_DPICHANGED: {
             g_dpi = HIWORD(wParam);
-            createFonts();
             const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
             SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                          suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1716,6 +1769,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_TIMER:
+            if (wParam == kAnimTimerId) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (wParam != kTimerId)
                 break;
             g_caretOn = !g_caretOn;
@@ -1738,13 +1795,13 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         case WM_MOUSEMOVE: {
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            const HDC   dc    = GetDC(hwnd);
-            const int   chip  = chipAt(dc, point);
-            const int   row   = isConsoleLike(g_section) ? -1 : rowAt(point);
+            g_gui.mx = dip(point.x);
+            g_gui.my = dip(point.y);
+            const int   chip  = chipAt(point);
+            const int   row   = (isConsoleLike(g_section) || g_section == Section::Settings) ? -1 : rowAt(point);
             const bool  close = inside(closeRect(), point);
-            ReleaseDC(hwnd, dc);
 
-            if (chip != g_hoverChip || row != g_hoverRow || close != g_hoverClose) {
+            if (g_section == Section::Settings || chip != g_hoverChip || row != g_hoverRow || close != g_hoverClose) {
                 g_hoverChip  = chip;
                 g_hoverRow   = row;
                 g_hoverClose = close;
@@ -1754,9 +1811,27 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case WM_LBUTTONDOWN: {
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            const HDC   dc = GetDC(hwnd);
-            click(dc, point);
-            ReleaseDC(hwnd, dc);
+            g_gui.mx = dip(point.x);
+            g_gui.my = dip(point.y);
+            if (g_section == Section::Settings && chipAt(point) < 0 && !inside(closeRect(), point)) {
+                SetFocus(hwnd);
+                SetCapture(hwnd);
+                g_gui.down = g_gui.downEdge = true;
+                invalidate();
+                return 0;
+            }
+            click(point);
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (g_gui.down) {
+                ReleaseCapture();
+                g_gui.mx   = dip(GET_X_LPARAM(lParam));
+                g_gui.my   = dip(GET_Y_LPARAM(lParam));
+                g_gui.down = false;
+                invalidate();
+                return 0;
+            }
             return 0;
         }
         case WM_MOUSEWHEEL:
@@ -1767,6 +1842,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         case WM_KEYDOWN: keyDown(wParam); return 0;
         case WM_CHAR: charInput(wParam); return 0;
+        case WM_NCCALCSIZE:
+            if (wParam)
+                return 0;
+            break;
         case WM_NCHITTEST: {
             const LRESULT hit = DefWindowProcW(hwnd, message, wParam, lParam);
             if (hit == HTCLIENT) {
@@ -1808,23 +1887,18 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_CLOSE:
             setShellShown(false);
             return 0;
+        case WM_HOTKEY:
+            if (wParam == kHotKeySearchWin || wParam == kHotKeySearchAlt) {
+                g_search.toggle();
+                return 0;
+            }
+            break;
         case WM_DESTROY:
+            UnregisterHotKey(hwnd, kHotKeySearchWin);
+            UnregisterHotKey(hwnd, kHotKeySearchAlt);
+            g_search.destroy();
+            g_guide.destroy();
             KillTimer(hwnd, kTimerId);
-            for (const auto& [color, brush] : g_brushes)
-                DeleteObject(brush);
-            for (const auto& [color, pen] : g_pens)
-                DeleteObject(pen);
-            g_brushes.clear();
-            g_pens.clear();
-            if (g_font)
-                DeleteObject(g_font);
-            if (g_fontBold)
-                DeleteObject(g_fontBold);
-            if (g_fontBrand)
-                DeleteObject(g_fontBrand);
-            if (g_fontClock)
-                DeleteObject(g_fontClock);
-            g_font = g_fontBold = g_fontBrand = g_fontClock = nullptr;
             if (g_clockWindow)
                 DestroyWindow(g_clockWindow);
             g_clockWindow = nullptr;
@@ -1908,12 +1982,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                         height, nullptr, nullptr, instance, nullptr);
     if (!g_window)
         return 1;
+    applyShellDwmFrame();
 
     // The window may sit on a monitor whose DPI differs from the system one;
     // re-measure once the real DPI is known.
     if (const UINT dpi = GetDpiForWindow(g_window); dpi > 0 && dpi != static_cast<UINT>(g_dpi)) {
         g_dpi = static_cast<int>(dpi);
-        createFonts();
         std::tie(width, height) = measure();
         SetWindowPos(g_window, nullptr, work.left + ((work.right - work.left) - width) / 2,
                      work.top + ((work.bottom - work.top) - height) / 2, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1929,21 +2003,53 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     clockClass.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     clockClass.lpszClassName = kClockClass;
     if (RegisterClassExW(&clockClass)) {
-        const int clockWidth  = px(320);
-        const int clockHeight = px(108);
-        g_clockWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, kClockClass, L"Hyprwin Clock",
-                                        WS_POPUP, work.right - clockWidth - px(24), work.bottom - clockHeight - px(24), clockWidth,
-                                        clockHeight, nullptr, nullptr, instance, nullptr);
+        const int clockWidth  = px(430);
+        const int clockHeight = px(114);
+        g_clockWindow = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, kClockClass,
+                                        L"Hyprwin Clock", WS_POPUP, work.right - clockWidth - px(28),
+                                        work.bottom - clockHeight - px(24), clockWidth, clockHeight, nullptr, nullptr, instance, nullptr);
+        if (g_clockWindow) {
+            g_clockGui.reduceMotion = g_gui.reduceMotion;
+            if (!g_clockGui.init(g_clockWindow)) {
+                DestroyWindow(g_clockWindow);
+                g_clockWindow = nullptr;
+            }
+        }
         if (g_clockWindow) {
             // Behind every normal window: it decorates the bare desktop only.
             SetWindowPos(g_clockWindow, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            InvalidateRect(g_clockWindow, nullptr, FALSE);
+            updateTransparentClock(g_clockWindow);
         }
     }
 
-    setShellShown(true);
-    UpdateWindow(g_window);
-    SetForegroundWindow(g_window);
+    // Shared SettingsPanel callback: keep shell theme, search overlay and clock in sync.
+    g_settingsPanel.onConfigChanged = [](const hw::Config& cfg) {
+        g_config = cfg;
+        applyTheme();
+        invalidate();
+    };
+    g_settingsPanel.load(true);
+
+    // Spotlight-style search overlay: open windows, apps, and files.
+    // Try Win+Space first; also register Ctrl+Alt+Space in case Windows reserves Win+Space.
+    g_search.create(instance);
+    g_search.setTheme(g_theme);
+    g_search.setReduceMotion(g_gui.reduceMotion);
+    RegisterHotKey(g_window, kHotKeySearchWin, MOD_WIN | MOD_NOREPEAT, VK_SPACE);
+    RegisterHotKey(g_window, kHotKeySearchAlt, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE);
+
+    // Compact semi-transparent shortcuts guide card (bottom-left on bare desktop).
+    g_guide.onDontShowAgain = []() {
+        g_config.shellShowGuide = false;
+        writeKeys({{"shell:show_guide", "false"}});
+    };
+    g_guide.create(instance, work);
+    g_guide.setTheme(g_theme);
+    g_guide.setEnabled(g_config.shellShowGuide);
+
+    // Start quietly on the desktop (clock + optional guide card); the full
+    // shell only opens when explicitly summoned via Ctrl+Alt+S or Settings.
+    setShellShown(false);
 
     // The core publishes every state change through the shared API, so the
     // shell reacts instantly instead of waiting for its 2 s poll. The timer
@@ -1985,3 +2091,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     return static_cast<int>(message.wParam);
 }
+
+
+
+

@@ -29,6 +29,7 @@ class DwindleLayout : public ILayout {
     [[nodiscard]] const char* name() const override;
 
     void setSplitMultiplier(float multiplier);
+    void setSplitRatio(float fraction);
 
   private:
     struct Node {
@@ -49,6 +50,7 @@ class DwindleLayout : public ILayout {
     std::unique_ptr<Node> m_root;
     Node*                 m_focused         = nullptr;
     float                 m_splitMultiplier = 1.f;
+    float                 m_rootRatio       = 1.f;
 };
 
 }

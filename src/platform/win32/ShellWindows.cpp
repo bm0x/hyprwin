@@ -24,6 +24,29 @@ struct Surface {
 
 Surface g_taskbar;
 Surface g_icons;
+bool    g_savedWorkAreaValid = false;
+RECT    g_savedWorkArea{};
+
+void expandWorkAreaForHiddenTaskbar() {
+    if (!g_savedWorkAreaValid) {
+        if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &g_savedWorkArea, 0))
+            g_savedWorkAreaValid = true;
+    }
+    const HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO    mi{sizeof(mi)};
+    if (GetMonitorInfoW(primary, &mi)) {
+        RECT full = mi.rcMonitor;
+        SystemParametersInfoW(SPI_SETWORKAREA, 0, &full, SPIF_SENDCHANGE);
+    }
+}
+
+void restoreSavedWorkArea() {
+    if (!g_savedWorkAreaValid)
+        return;
+    RECT restore = g_savedWorkArea;
+    SystemParametersInfoW(SPI_SETWORKAREA, 0, &restore, SPIF_SENDCHANGE);
+    g_savedWorkAreaValid = false;
+}
 
 struct ClassQuery {
     const wchar_t*     className;
@@ -100,8 +123,10 @@ void showOrHide(const std::vector<HWND>& handles, bool show) {
 
 void applyTaskbar(bool hide) {
     if (!hide) {
-        if (g_taskbar.active)
+        if (g_taskbar.active) {
             showOrHide(g_taskbar.handles, true);
+            restoreSavedWorkArea();
+        }
         g_taskbar.active = false;
         g_taskbar.handles.clear();
         return;
@@ -114,8 +139,11 @@ void applyTaskbar(bool hide) {
         g_taskbar.handles.insert(g_taskbar.handles.end(), secondary.begin(), secondary.end());
     }
 
+    const bool wasActive = g_taskbar.active;
     showOrHide(g_taskbar.handles, false);
     g_taskbar.active = true;
+    if (!wasActive)
+        expandWorkAreaForHiddenTaskbar();
 }
 
 void applyIcons(bool hide) {

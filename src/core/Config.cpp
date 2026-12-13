@@ -155,6 +155,8 @@ Config loadConfig(const std::filesystem::path& path) {
             config.shellHideTaskbar = parseBool(value);
         else if (key == "shell:hide_desktop")
             config.shellHideDesktop = parseBool(value);
+        else if (key == "shell:show_guide")
+            config.shellShowGuide = parseBool(value);
         else
             std::fprintf(stderr, "[hyprwin] %s:%d: unknown key '%s'\n", path.string().c_str(), lineNumber, key.c_str());
     }

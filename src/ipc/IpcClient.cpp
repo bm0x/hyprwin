@@ -11,7 +11,18 @@ constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\hyprwin";
 }
 
 std::string send(const std::string& request) {
-    const HANDLE pipe = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    // Multiple frontends (bar, shell, settings) wake up on the same core event;
+    // wait briefly when the single-instance pipe server is busy with another client.
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        pipe = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (pipe != INVALID_HANDLE_VALUE)
+            break;
+        if (GetLastError() != ERROR_PIPE_BUSY)
+            return {};
+        if (!WaitNamedPipeW(kPipeName, 150))
+            return {};
+    }
     if (pipe == INVALID_HANDLE_VALUE)
         return {};
 

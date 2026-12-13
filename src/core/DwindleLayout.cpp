@@ -48,6 +48,8 @@ void DwindleLayout::insert(WindowId window) {
     target->second         = makeLeaf(window);
     target->first->parent  = target;
     target->second->parent = target;
+    if (target == m_root.get())
+        target->ratio = m_rootRatio;
     m_focused              = target->second.get();
 }
 
@@ -87,6 +89,12 @@ void DwindleLayout::focus(WindowId window) {
 
 void DwindleLayout::setSplitMultiplier(float multiplier) {
     m_splitMultiplier = multiplier > 0.f ? multiplier : 1.f;
+}
+
+void DwindleLayout::setSplitRatio(float fraction) {
+    m_rootRatio = std::clamp(fraction * 2.f, 0.4f, 1.6f);
+    if (m_root && !m_root->leaf)
+        m_root->ratio = m_rootRatio;
 }
 
 bool DwindleLayout::empty() const {

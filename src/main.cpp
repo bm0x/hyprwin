@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -39,6 +40,10 @@ constexpr UINT_PTR kRetileTimer   = 1;
 constexpr UINT     kRetileDelayMs = 50;
 constexpr UINT_PTR kConfigTimer   = 2;
 constexpr UINT     kConfigPollMs  = 1000;
+constexpr UINT_PTR kAnimTimer     = 3;
+constexpr UINT     kAnimMs        = 16;
+constexpr UINT_PTR kShiftTimer    = 4;
+constexpr UINT     kShiftPollMs   = 24;
 
 enum HotkeyId : int {
     HK_QUIT = 1,
@@ -47,6 +52,10 @@ enum HotkeyId : int {
     HK_FOCUS_PREV,
     HK_CYCLE_LAYOUT,
     HK_SHELL,
+    HK_RESIZE_SHRINK,
+    HK_RESIZE_GROW,
+    HK_MASTER_INC,
+    HK_MASTER_DEC,
     HK_WORKSPACE_BASE     = 100, // + 1..9
     HK_MOVE_WORKSPACE_BASE = 200, // + 1..9
 };
@@ -93,6 +102,22 @@ std::vector<RECT>                                            g_barRects;
 bool                                                        g_launchedBar = false;
 std::unordered_map<std::uintmax_t, RECT>                     g_originalPlacement;
 std::uintmax_t                                              g_focused       = 0;
+
+struct WindowAnim {
+    hw::layout::Rect from{};
+    hw::layout::Rect to{};
+    ULONGLONG        startMs = 0;
+    ULONGLONG        durMs   = 170;
+};
+
+std::unordered_map<std::uintmax_t, WindowAnim> g_windowAnims;
+bool                                           g_animTimerActive = false;
+bool                                           g_inAnimStep      = false;
+
+// Shift + cursor smart resize / swap state
+bool           g_shiftResizing = false;
+std::uintmax_t g_shiftDragWin  = 0;
+POINT          g_lastShiftPt{-1, -1};
 bool                                                        g_retilePending = false;
 std::filesystem::file_time_type                              g_configWriteTime{};
 UINT                                                        g_taskbarCreatedMessage = 0;
@@ -178,6 +203,50 @@ bool isProcessSkipped(HWND hwnd) {
     return std::find(g_config.skipProcesses.begin(), g_config.skipProcesses.end(), name) != g_config.skipProcesses.end();
 }
 
+// Detects exclusive or borderless fullscreen apps and games so Hyprwin never
+// tiles, resizes, or decorates them.
+bool isFullscreenWindow(HWND hwnd) {
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd))
+        return false;
+    if (hwnd == GetShellWindow() || hwnd == GetDesktopWindow())
+        return false;
+
+    wchar_t cls[64]{};
+    GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+    if (lstrcmpW(cls, L"Progman") == 0 || lstrcmpW(cls, L"WorkerW") == 0 || lstrcmpW(cls, kBarWindowClass) == 0 ||
+        lstrcmpW(cls, L"HyprwinShellWindow") == 0 || lstrcmpW(cls, L"HyprwinSearchWindow") == 0)
+        return false;
+
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr))
+        return false;
+
+    const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO    mi{sizeof(mi)};
+    if (!GetMonitorInfoW(monitor, &mi))
+        return false;
+
+    const RECT& m = mi.rcMonitor;
+    const bool  coversMonitor = wr.left <= m.left + 2 && wr.top <= m.top + 2 && wr.right >= m.right - 2 && wr.bottom >= m.bottom - 2;
+    if (!coversMonitor)
+        return false;
+
+    const LONG_PTR style      = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const bool     borderless = (style & WS_CAPTION) != WS_CAPTION || (style & WS_POPUP) != 0;
+    const bool     overTaskbar = (m.bottom - m.top) > (mi.rcWork.bottom - mi.rcWork.top) ||
+                                 (m.right - m.left) > (mi.rcWork.right - mi.rcWork.left);
+    return borderless || overTaskbar;
+}
+
+bool isRunningFullscreenGame() {
+    QUERY_USER_NOTIFICATION_STATE state{};
+    if (SUCCEEDED(SHQueryUserNotificationState(&state))) {
+        if (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY || state == QUNS_PRESENTATION_MODE)
+            return true;
+    }
+    return false;
+}
+
 // Structural filter: could this window be managed at all? Visibility and
 // minimization are handled separately so workspace-hidden windows stay tracked.
 bool isCandidate(HWND hwnd) {
@@ -209,6 +278,9 @@ bool isCandidate(HWND hwnd) {
         return false;
 
     if (isProcessSkipped(hwnd))
+        return false;
+
+    if (isFullscreenWindow(hwnd))
         return false;
 
     return true;
@@ -259,8 +331,51 @@ void moveVisible(HWND hwnd, const hw::layout::Rect& target) {
     const int borderWidth  = (frame.right - frame.left) - (visible.right - visible.left);
     const int borderHeight = (frame.bottom - frame.top) - (visible.bottom - visible.top);
 
-    SetWindowPos(hwnd, nullptr, target.x - borderLeft, target.y - borderTop, target.w + borderWidth, target.h + borderHeight,
+    // Respect minimum usable window size so narrow splits never break app UI.
+    int desiredW = std::max(260, target.w) + borderWidth;
+    int desiredH = std::max(160, target.h) + borderHeight;
+    MINMAXINFO mmi{};
+    if (SendMessageTimeoutW(hwnd, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&mmi), SMTO_ABORTIFHUNG, 25, nullptr)) {
+        if (mmi.ptMinTrackSize.x > 0 && mmi.ptMinTrackSize.x < 1200)
+            desiredW = std::max(desiredW, static_cast<int>(mmi.ptMinTrackSize.x));
+        if (mmi.ptMinTrackSize.y > 0 && mmi.ptMinTrackSize.y < 900)
+            desiredH = std::max(desiredH, static_cast<int>(mmi.ptMinTrackSize.y));
+    }
+
+    SetWindowPos(hwnd, nullptr, target.x - borderLeft, target.y - borderTop, desiredW, desiredH,
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+COLORREF toColorRef(std::uint32_t color) {
+    return RGB((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
+}
+
+COLORREF inactiveBorderColor() {
+    const auto mix = [](int a, int b) { return (a * 82 + b * 18) / 100; };
+    const int  r   = mix((g_config.theme.bg >> 16) & 0xFF, (g_config.theme.fg >> 16) & 0xFF);
+    const int  g   = mix((g_config.theme.bg >> 8) & 0xFF, (g_config.theme.fg >> 8) & 0xFF);
+    const int  b   = mix(g_config.theme.bg & 0xFF, g_config.theme.fg & 0xFF);
+    return RGB(r, g, b);
+}
+
+// Applies Hyprland-style rounded corners and active/inactive border color via
+// DWM (Windows 11+; silently ignored on older Windows builds).
+void styleTiledWindow(HWND hwnd, bool focused) {
+    constexpr DWORD kCornerAttr   = 33; // DWMWA_WINDOW_CORNER_PREFERENCE
+    constexpr DWORD kBorderAttr   = 34; // DWMWA_BORDER_COLOR
+    const DWORD     round         = 2;  // DWMWCP_ROUND
+    const COLORREF  borderColor   = focused ? toColorRef(g_config.theme.accent) : inactiveBorderColor();
+    DwmSetWindowAttribute(hwnd, kCornerAttr, &round, sizeof(round));
+    DwmSetWindowAttribute(hwnd, kBorderAttr, &borderColor, sizeof(borderColor));
+}
+
+void restoreWindowStyle(HWND hwnd) {
+    constexpr DWORD kCornerAttr = 33;
+    constexpr DWORD kBorderAttr = 34;
+    const DWORD     defCorner   = 0;          // DWMWCP_DEFAULT
+    const COLORREF  defBorder   = 0xFFFFFFFF; // DWMWA_COLOR_DEFAULT
+    DwmSetWindowAttribute(hwnd, kCornerAttr, &defCorner, sizeof(defCorner));
+    DwmSetWindowAttribute(hwnd, kBorderAttr, &defBorder, sizeof(defBorder));
 }
 
 std::unique_ptr<hw::layout::ILayout> createLayout(const std::string& name) {
@@ -416,9 +531,229 @@ void reserveBarSpace(RECT& work) {
     }
 }
 
-void applyLayout() {
-    if (!g_tiling)
+hw::layout::Rect visibleRectOf(HWND hwnd) {
+    RECT r{};
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r))))
+        GetWindowRect(hwnd, &r);
+    return {r.left, r.top, r.right - r.left, r.bottom - r.top};
+}
+
+bool sameRect(const hw::layout::Rect& a, const hw::layout::Rect& b, int tol = 2) {
+    return std::abs(a.x - b.x) <= tol && std::abs(a.y - b.y) <= tol && std::abs(a.w - b.w) <= tol && std::abs(a.h - b.h) <= tol;
+}
+
+void stepWindowAnims() {
+    if (g_windowAnims.empty()) {
+        if (g_animTimerActive) {
+            KillTimer(g_messageWindow, kAnimTimer);
+            g_animTimerActive = false;
+        }
         return;
+    }
+
+    g_inAnimStep        = true;
+    const ULONGLONG now = GetTickCount64();
+    for (auto it = g_windowAnims.begin(); it != g_windowAnims.end();) {
+        const HWND hwnd = toHwnd(it->first);
+        if (!IsWindow(hwnd) || IsIconic(hwnd)) {
+            it = g_windowAnims.erase(it);
+            continue;
+        }
+        const float raw   = std::clamp(static_cast<float>(now - it->second.startMs) / static_cast<float>(it->second.durMs), 0.f, 1.f);
+        const float inv   = 1.f - raw;
+        const float eased = 1.f - inv * inv * inv; // easeOutCubic
+        hw::layout::Rect cur{
+            it->second.from.x + static_cast<int>((it->second.to.x - it->second.from.x) * eased),
+            it->second.from.y + static_cast<int>((it->second.to.y - it->second.from.y) * eased),
+            it->second.from.w + static_cast<int>((it->second.to.w - it->second.from.w) * eased),
+            it->second.from.h + static_cast<int>((it->second.to.h - it->second.from.h) * eased),
+        };
+        moveVisible(hwnd, cur);
+        if (raw >= 1.f)
+            it = g_windowAnims.erase(it);
+        else
+            ++it;
+    }
+    g_inAnimStep = false;
+
+    if (g_windowAnims.empty() && g_animTimerActive) {
+        KillTimer(g_messageWindow, kAnimTimer);
+        g_animTimerActive = false;
+    }
+}
+
+// Smoothly transitions a window to its tiled box without shrinking it below its
+// target size (preventing MINMAXINFO jumps/reflows) and without colliding with
+// repeated applyLayout() calls targeting the same rect.
+void animateWindowTo(std::uintmax_t id, const hw::layout::Rect& target, bool newlyTiled) {
+    const HWND hwnd = toHwnd(id);
+    BOOL       anim = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
+
+    if (!anim || g_shiftResizing) {
+        g_windowAnims.erase(id);
+        if (!sameRect(visibleRectOf(hwnd), target))
+            moveVisible(hwnd, target);
+        return;
+    }
+
+    if (auto it = g_windowAnims.find(id); it != g_windowAnims.end()) {
+        if (sameRect(it->second.to, target))
+            return; // already gliding cleanly toward this exact slot
+        it->second.from    = visibleRectOf(hwnd);
+        it->second.to      = target;
+        it->second.startMs = GetTickCount64();
+        it->second.durMs   = 140;
+        return;
+    }
+
+    const hw::layout::Rect cur = visibleRectOf(hwnd);
+    if (!newlyTiled && sameRect(cur, target))
+        return;
+
+    const hw::layout::Rect start = newlyTiled ? hw::layout::Rect{target.x, target.y + 32, target.w, target.h} : cur;
+    g_windowAnims[id]            = WindowAnim{start, target, GetTickCount64(), newlyTiled ? 150ULL : 140ULL};
+    if (newlyTiled) {
+        g_inAnimStep = true;
+        moveVisible(hwnd, start);
+        g_inAnimStep = false;
+    }
+    if (!g_animTimerActive) {
+        SetTimer(g_messageWindow, kAnimTimer, kAnimMs, nullptr);
+        g_animTimerActive = true;
+    }
+}
+
+void swapWindowsInWorkspace(HMONITOR monitor, std::uintmax_t a, std::uintmax_t b) {
+    if (a == b)
+        return;
+    auto& state = g_monitorStates[monitor];
+    auto& slot  = state.layouts[state.activeWorkspace];
+    if (!slot || !slot->contains(a) || !slot->contains(b))
+        return;
+
+    auto ids = slot->windows();
+    auto ia  = std::find(ids.begin(), ids.end(), a);
+    auto ib  = std::find(ids.begin(), ids.end(), b);
+    if (ia == ids.end() || ib == ids.end())
+        return;
+    std::iter_swap(ia, ib);
+
+    const std::string layoutName = slot->name();
+    auto              fresh      = createLayout(layoutName);
+    for (const auto id : ids)
+        fresh->insert(id);
+    if (const auto f = slot->focused())
+        fresh->focus(*f);
+    slot = std::move(fresh);
+}
+
+void applyLayout();
+
+// Smart Shift + cursor resizing and window redistribution.
+void pollShiftInteraction() {
+    if (!g_tiling || isRunningFullscreenGame()) {
+        g_shiftResizing = false;
+        g_shiftDragWin  = 0;
+        return;
+    }
+
+    const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    if (!shiftDown) {
+        if (g_shiftResizing) {
+            g_shiftResizing = false;
+            publishOptions();
+        }
+        g_shiftDragWin = 0;
+        g_lastShiftPt  = {-1, -1};
+        return;
+    }
+
+    POINT pt{};
+    if (!GetCursorPos(&pt))
+        return;
+    if (pt.x == g_lastShiftPt.x && pt.y == g_lastShiftPt.y)
+        return;
+    g_lastShiftPt = pt;
+
+    const HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    if (!g_monitorStates.contains(monitor))
+        return;
+
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(monitor, &mi))
+        return;
+    RECT reserved = g_config.shellHideTaskbar ? mi.rcMonitor : mi.rcWork;
+    reserveBarSpace(reserved);
+    const hw::layout::Rect usable{reserved.left, reserved.top, reserved.right - reserved.left, reserved.bottom - reserved.top};
+    if (usable.w <= 0 || usable.h <= 0)
+        return;
+
+    auto& layout = workspaceLayout(monitor, g_monitorStates.at(monitor).activeWorkspace);
+    const auto arranged = layout.arrange(usable, g_config.gapsIn, g_config.gapsOut);
+    if (arranged.size() < 2)
+        return;
+
+    const bool lbtn = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    const bool rbtn = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+
+    // 1. Shift + Left-drag: swap/redistribute windows as cursor crosses between tiled slots.
+    if (lbtn && !g_shiftResizing) {
+        std::uintmax_t hovered = 0;
+        for (const auto& [id, box] : arranged) {
+            if (pt.x >= box.x && pt.x <= box.x + box.w && pt.y >= box.y && pt.y <= box.y + box.h) {
+                hovered = id;
+                break;
+            }
+        }
+        if (hovered) {
+            if (!g_shiftDragWin) {
+                g_shiftDragWin = hovered;
+            } else if (g_shiftDragWin != hovered) {
+                swapWindowsInWorkspace(monitor, g_shiftDragWin, hovered);
+                applyLayout();
+                publishOptions();
+            }
+        }
+        return;
+    } else {
+        g_shiftDragWin = 0;
+    }
+
+    // 2. Shift + cursor crossing any internal vertical split seam (or Shift + Right-drag): live resize ratio!
+    bool nearSeam = rbtn;
+    if (!nearSeam && !g_shiftResizing) {
+        for (const auto& [id, box] : arranged) {
+            (void)id;
+            const int rightEdge = box.x + box.w + g_config.gapsIn / 2;
+            if (rightEdge > usable.x + 60 && rightEdge < usable.x + usable.w - 60 && std::abs(pt.x - rightEdge) <= 28) {
+                nearSeam = true;
+                break;
+            }
+        }
+    }
+    if (nearSeam)
+        g_shiftResizing = true;
+
+    if (g_shiftResizing) {
+        const float ratio = std::clamp(static_cast<float>(pt.x - usable.x) / static_cast<float>(usable.w), 0.20f, 0.80f);
+        if (std::fabs(ratio - g_config.masterRatio) >= 0.006f) {
+            g_config.masterRatio = ratio;
+            if (auto* m = dynamic_cast<hw::layout::MasterLayout*>(&layout))
+                m->setMasterRatio(g_config.masterRatio);
+            if (auto* d = dynamic_cast<hw::layout::DwindleLayout*>(&layout))
+                d->setSplitRatio(g_config.masterRatio);
+            applyLayout();
+        }
+    }
+}
+
+void applyLayout() {
+    if (!g_tiling || isRunningFullscreenGame())
+        return;
+
+    const HWND     fg                = GetForegroundWindow();
+    const HMONITOR fullscreenMonitor = isFullscreenWindow(fg) ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) : nullptr;
 
     collectBarRects();
 
@@ -428,6 +763,8 @@ void applyLayout() {
         monitors.push_back(monitor);
 
     for (const HMONITOR monitor : monitors) {
+        if (fullscreenMonitor && monitor == fullscreenMonitor)
+            continue;
         MONITORINFO monitorInfo{};
         monitorInfo.cbSize = sizeof(monitorInfo);
         if (!GetMonitorInfoW(monitor, &monitorInfo))
@@ -455,13 +792,15 @@ void applyLayout() {
             if (IsZoomed(hwnd))
                 ShowWindow(hwnd, SW_RESTORE);
 
-            if (!g_originalPlacement.contains(id)) {
+            const bool newlyTiled = !g_originalPlacement.contains(id);
+            if (newlyTiled) {
                 RECT placement{};
                 if (GetWindowRect(hwnd, &placement))
                     g_originalPlacement.emplace(id, placement);
             }
 
-            moveVisible(hwnd, box);
+            animateWindowTo(id, box, newlyTiled);
+            styleTiledWindow(hwnd, id == g_focused);
         }
 
         // Monocle stacks every window on the same box: keep the focused one on top.
@@ -475,18 +814,42 @@ void applyLayout() {
 
 // Reconciles window assignments and per-workspace layouts, then hides or
 // shows windows depending on which workspace is active on their monitor.
-void syncWorkspaces() {
-    const auto windows = enumerateCandidates();
+void syncWorkspaces(bool switchingWorkspace = false) {
+    const auto windows    = enumerateCandidates();
+    const HWND foreground = GetForegroundWindow();
 
     for (const HWND hwnd : windows) {
-        const auto id      = toId(hwnd);
-        const auto monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        const auto id        = toId(hwnd);
+        const bool isHidden  = g_hiddenByWorkspace.contains(id);
+        const bool isVisible = IsWindowVisible(hwnd) != FALSE;
+        const bool isMin     = IsIconic(hwnd) != FALSE;
 
-        auto [position, inserted] = g_windowWorkspace.try_emplace(id, std::make_pair(monitor, g_monitorStates[monitor].activeWorkspace));
+        // Do not pre-assign invisible background/tray windows to workspace 1;
+        // wait until the user actually shows/opens them so they join whichever
+        // workspace is active at that moment.
+        if (!isVisible && !isHidden && !isMin)
+            continue;
 
-        // A window dragged to another monitor joins that monitor's active workspace.
-        if (!inserted && position->second.first != monitor)
-            position->second = std::make_pair(monitor, g_monitorStates[monitor].activeWorkspace);
+        const auto monitor   = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        const int  activeWs  = g_monitorStates[monitor].activeWorkspace;
+
+        auto [position, inserted] = g_windowWorkspace.try_emplace(id, std::make_pair(monitor, activeWs));
+
+        if (!inserted) {
+            // A window dragged to another monitor joins that monitor's active workspace.
+            if (position->second.first != monitor) {
+                position->second = std::make_pair(monitor, activeWs);
+                g_hiddenByWorkspace.erase(id);
+            }
+            // Only outside a workspace switch: if the user explicitly re-opened or
+            // restored an app from another workspace (e.g. from the Dock, Search, or
+            // single-instance relaunch), adopt it into the current active workspace.
+            else if (!switchingWorkspace && isVisible && !isMin && position->second.second != activeWs &&
+                     (hwnd == foreground || isHidden)) {
+                position->second = std::make_pair(monitor, activeWs);
+                g_hiddenByWorkspace.erase(id);
+            }
+        }
     }
 
     std::unordered_set<std::uintmax_t> alive;
@@ -593,7 +956,7 @@ void switchWorkspaceOn(HMONITOR monitor, int workspace) {
 
     g_monitorStates[monitor].activeWorkspace = workspace;
 
-    syncWorkspaces();
+    syncWorkspaces(true);
     applyLayout();
 
     if (const auto focused = workspaceLayout(monitor, workspace).focused()) {
@@ -667,6 +1030,7 @@ void setTiling(bool enabled) {
             continue;
         SetWindowPos(hwnd, nullptr, placement.left, placement.top, placement.right - placement.left, placement.bottom - placement.top,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        restoreWindowStyle(hwnd);
     }
 
     g_originalPlacement.clear();
@@ -1025,24 +1389,10 @@ void handleRetile() {
 }
 
 void CALLBACK onWinEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG, DWORD, DWORD) {
-    if (!hwnd || hwnd == g_messageWindow)
+    if (g_inAnimStep || !hwnd || hwnd == g_messageWindow)
         return;
     if (event >= EVENT_OBJECT_CREATE && idObject != OBJID_WINDOW)
         return;
-
-    // The shell is the welcome surface: when the bare desktop is focused
-    // again, bring it back instead of leaving just a wallpaper.
-    if (event == EVENT_SYSTEM_FOREGROUND) {
-        wchar_t className[64]{};
-        GetClassNameW(hwnd, className, std::size(className));
-        const bool desktop = lstrcmpW(className, L"Progman") == 0 || lstrcmpW(className, L"WorkerW") == 0;
-
-        const HWND shell = findWindowByClass(L"HyprwinShellWindow");
-        if (desktop && shell && !IsWindowVisible(shell)) {
-            ShowWindow(shell, SW_SHOW);
-            SetForegroundWindow(shell);
-        }
-    }
 
     scheduleRetile();
 }
@@ -1071,6 +1421,28 @@ LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 case HK_FOCUS_PREV: executeCommand(Command::FocusPrev); break;
                 case HK_CYCLE_LAYOUT: executeCommand(Command::LayoutCycle); break;
                 case HK_SHELL: launchShell(); break;
+                case HK_RESIZE_SHRINK:
+                case HK_RESIZE_GROW: {
+                    const float step = (wParam == HK_RESIZE_GROW) ? 0.05f : -0.05f;
+                    g_config.masterRatio = std::clamp(g_config.masterRatio + step, 0.20f, 0.80f);
+                    if (auto* m = dynamic_cast<hw::layout::MasterLayout*>(&activeLayout()))
+                        m->setMasterRatio(g_config.masterRatio);
+                    if (auto* d = dynamic_cast<hw::layout::DwindleLayout*>(&activeLayout()))
+                        d->setSplitRatio(g_config.masterRatio);
+                    applyLayout();
+                    publishOptions();
+                    break;
+                }
+                case HK_MASTER_INC:
+                case HK_MASTER_DEC: {
+                    const int delta = (wParam == HK_MASTER_INC) ? 1 : -1;
+                    g_config.masterCount = std::clamp(g_config.masterCount + delta, 1, 4);
+                    if (auto* m = dynamic_cast<hw::layout::MasterLayout*>(&activeLayout()))
+                        m->setMasterCount(g_config.masterCount);
+                    applyLayout();
+                    publishOptions();
+                    break;
+                }
                 default: break;
             }
             return 0;
@@ -1102,6 +1474,14 @@ LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 checkConfigReload();
                 syncBarSpace();
                 applyShellSurface();
+                return 0;
+            }
+            if (wParam == kAnimTimer) {
+                stepWindowAnims();
+                return 0;
+            }
+            if (wParam == kShiftTimer) {
+                pollShiftInteraction();
                 return 0;
             }
             break;
@@ -1169,6 +1549,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     // The shell is the primary surface: with the taskbar hidden it is the
     // only way back in, so it gets its own global hotkey.
     hotkeysOk      = (RegisterHotKey(g_messageWindow, HK_SHELL, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S') != FALSE) && hotkeysOk;
+    RegisterHotKey(g_messageWindow, HK_RESIZE_SHRINK, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_LEFT);
+    RegisterHotKey(g_messageWindow, HK_RESIZE_GROW,   MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_RIGHT);
+    RegisterHotKey(g_messageWindow, HK_MASTER_INC,    MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_UP);
+    RegisterHotKey(g_messageWindow, HK_MASTER_DEC,    MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_DOWN);
 
     for (int i = 1; i <= 9; ++i) {
         hotkeysOk = (RegisterHotKey(g_messageWindow, HK_WORKSPACE_BASE + i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '0' + i) != FALSE) && hotkeysOk;
@@ -1181,6 +1565,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                     MB_ICONWARNING | MB_OK);
 
     SetTimer(g_messageWindow, kConfigTimer, kConfigPollMs, nullptr);
+    SetTimer(g_messageWindow, kShiftTimer, kShiftPollMs, nullptr);
 
     const HWINEVENTHOOK objectHook =
         SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, nullptr, onWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -1194,7 +1579,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         if (request == "ping")
             return "pong";
         if (request == "version")
-            return "hyprwin 0.2.0 (stage 1)";
+            return "hyprwin 0.3.0 (stage 2)";
 
         if (request == "getoption" || request.rfind("getoption ", 0) == 0) {
             const std::string key = request.size() > 10 ? request.substr(10) : std::string();
@@ -1410,7 +1795,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     g_hiddenByWorkspace.clear();
 
+    for (const auto& [id, placement] : g_originalPlacement) {
+        (void)placement;
+        const HWND hwnd = toHwnd(id);
+        if (IsWindow(hwnd))
+            restoreWindowStyle(hwnd);
+    }
+
     KillTimer(g_messageWindow, kConfigTimer);
+    KillTimer(g_messageWindow, kAnimTimer);
+    KillTimer(g_messageWindow, kShiftTimer);
 
     if (minimizeHook)
         UnhookWinEvent(minimizeHook);
@@ -1425,6 +1819,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     UnregisterHotKey(g_messageWindow, HK_FOCUS_PREV);
     UnregisterHotKey(g_messageWindow, HK_CYCLE_LAYOUT);
     UnregisterHotKey(g_messageWindow, HK_SHELL);
+    UnregisterHotKey(g_messageWindow, HK_RESIZE_SHRINK);
+    UnregisterHotKey(g_messageWindow, HK_RESIZE_GROW);
+    UnregisterHotKey(g_messageWindow, HK_MASTER_INC);
+    UnregisterHotKey(g_messageWindow, HK_MASTER_DEC);
     for (int i = 1; i <= 9; ++i) {
         UnregisterHotKey(g_messageWindow, HK_WORKSPACE_BASE + i);
         UnregisterHotKey(g_messageWindow, HK_MOVE_WORKSPACE_BASE + i);

@@ -1,4 +1,4 @@
-// hyprbar — the Hyprwin bar.
+﻿// hyprbar — the Hyprwin bar.
 //
 // A thin frontend: it owns no window-management state. Geometry and theme
 // come from hyprwin.conf, live state (workspace, layout, tiling) comes from
@@ -6,6 +6,7 @@
 // One bar window is created per monitor, each showing its own workspace.
 
 #include <windows.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
 
@@ -22,13 +23,19 @@
 #include "api/HyprwinApi.h"
 #include "core/Config.hpp"
 #include "ipc/IpcClient.hpp"
+#include "ui/ControlCenter.hpp"
+#include "ui/Dock.hpp"
+#include "ui/FluentIcons.hpp"
+#include "ui/Gui.hpp"
 
 namespace {
 
 constexpr wchar_t  kBarWindowClass[]  = L"HyprwinBarWindow"; // keep in sync with hyprwin/src/main.cpp
 constexpr UINT_PTR kTimerId           = 1;
+constexpr UINT_PTR kFrameTimerId      = 2;
 constexpr UINT     kTickMs            = 1000;
 constexpr UINT     kMsgRecreate       = WM_APP + 1;
+constexpr UINT     kMsgAppBar         = WM_APP + 2;
 constexpr int      kWorkspaceCount    = 9;
 constexpr ULONGLONG kQueryIntervalMs  = 700;
 
@@ -38,30 +45,8 @@ constexpr int CMD_LAYOUT   = 3;
 constexpr int CMD_QUIT_BAR = 4;
 constexpr int CMD_QUIT_ALL = 5;
 
-COLORREF rgb(std::uint32_t color) {
-    return RGB((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
-}
+std::wstring widen(const std::string& t) { return std::wstring(t.begin(), t.end()); }
 
-// Blends two theme colors; used for muted text and hairlines.
-COLORREF mixColor(COLORREF a, COLORREF b, int bWeight) {
-    const auto channel = [a, b, bWeight](int shift) -> int {
-        const int value = (static_cast<int>((a >> shift) & 0xFF) * (100 - bWeight) + static_cast<int>((b >> shift) & 0xFF) * bWeight) / 100;
-        return std::clamp(value, 0, 255);
-    };
-    return RGB(channel(0), channel(8), channel(16));
-}
-
-void roundedRect(HDC dc, const RECT& rect, COLORREF fillColor, COLORREF borderColor, int radius) {
-    const HBRUSH  brush = CreateSolidBrush(fillColor);
-    const HPEN    pen   = CreatePen(PS_SOLID, 1, borderColor);
-    const HGDIOBJ oldBrush = SelectObject(dc, brush);
-    const HGDIOBJ oldPen   = SelectObject(dc, pen);
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(brush);
-    DeleteObject(pen);
-}
 
 int scale(int value, int dpi) {
     return MulDiv(value, dpi, 96);
@@ -72,18 +57,24 @@ int scale(int value, int dpi) {
 struct Bar {
     HWND                              hwnd       = nullptr;
     HMONITOR                          monitor    = nullptr;
-    HFONT                             font       = nullptr;
-    HFONT                             fontBold   = nullptr;
+    hw::ui::Gui                       gui;
+    bool                              frameTimer = false;
+    bool                              appBarRegistered = false;
+    RECT                              reservedRect{};
     int                               dpi        = 96;
     int                               workspace  = 1;
     std::string                       layout      = "dwindle";
     bool                              online      = false;
+    int                               missedPolls = 0;
     ULONGLONG                         lastQuery   = 0;
-    std::array<RECT, kWorkspaceCount> workspaceRects{};
-    RECT                              layoutRect{};
+    std::array<hw::ui::Rect, kWorkspaceCount> workspaceRects{};
+    hw::ui::Rect                              nowPlayingRect{};
+    hw::ui::Rect                              controlBtnRect{};
 };
 
 std::vector<std::unique_ptr<Bar>> g_bars;
+hw::ui::Dock                      g_dock;
+hw::ui::ControlCenter             g_controlCenter;
 hw::Config                        g_config;
 std::filesystem::file_time_type   g_configWriteTime{};
 HINSTANCE                         g_instance = nullptr;
@@ -91,13 +82,32 @@ HINSTANCE                         g_instance = nullptr;
 bool         g_tiling = true;
 std::wstring g_title;
 std::wstring g_clock;
+std::wstring g_shortDate;
+std::wstring g_nowPlaying;
+HWND         g_mediaHwnd = nullptr;
+bool         g_hasBattery = false;
+int          g_batteryPct = 100;
 
 void updateClock() {
     SYSTEMTIME time{};
     GetLocalTime(&time);
-    wchar_t buffer[8]{};
+    wchar_t buffer[16]{};
     swprintf(buffer, std::size(buffer), L"%02d:%02d", time.wHour, time.wMinute);
     g_clock = buffer;
+
+    wchar_t dateBuf[48]{};
+    if (GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &time, L"ddd dd MMM", dateBuf, static_cast<int>(std::size(dateBuf)), nullptr) > 0)
+        g_shortDate = dateBuf;
+    else
+        g_shortDate.clear();
+
+    SYSTEM_POWER_STATUS sps{};
+    if (GetSystemPowerStatus(&sps) && sps.BatteryLifePercent <= 100) {
+        g_hasBattery = (sps.BatteryFlag & 128) == 0;
+        g_batteryPct = sps.BatteryLifePercent;
+    } else {
+        g_hasBattery = false;
+    }
 }
 
 void updateTitle() {
@@ -117,55 +127,139 @@ void updateTitle() {
     g_title.assign(text, static_cast<std::size_t>(std::max(0, length)));
 }
 
+// Detects active music/media playback across Spotify, YouTube / YouTube Music,
+// SoundCloud, Apple Music, VLC, Tidal, etc. from live player window titles.
+void updateNowPlaying() {
+    struct Ctx {
+        std::wstring song;
+        HWND         hwnd = nullptr;
+    } ctx;
+
+    EnumWindows(
+        [](HWND h, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            if (!c->song.empty() || !IsWindowVisible(h))
+                return TRUE;
+            wchar_t title[256]{};
+            const int len = GetWindowTextW(h, title, 256);
+            if (len <= 0)
+                return TRUE;
+            std::wstring t(title, len);
+
+            DWORD pid = 0;
+            GetWindowThreadProcessId(h, &pid);
+            std::wstring exe;
+            if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+                wchar_t buf[MAX_PATH]{};
+                DWORD   sz = MAX_PATH;
+                if (QueryFullProcessImageNameW(p, 0, buf, &sz))
+                    exe = std::filesystem::path(buf).stem().wstring();
+                CloseHandle(p);
+            }
+            for (auto& ch : exe)
+                ch = static_cast<wchar_t>(towlower(ch));
+
+            if (exe == L"spotify") {
+                if (t != L"Spotify" && t != L"Spotify Free" && t != L"Spotify Premium" && t.find(L" - ") != std::wstring::npos) {
+                    c->song = t;
+                    c->hwnd = h;
+                    return FALSE;
+                }
+                return TRUE;
+            }
+            if (exe == L"vlc" || exe == L"musicbee" || exe == L"tidal" || exe == L"foobar2000") {
+                if (t.find(L" - ") != std::wstring::npos) {
+                    c->song = t.substr(0, t.rfind(L" - "));
+                    c->hwnd = h;
+                    return FALSE;
+                }
+                return TRUE;
+            }
+
+            for (const wchar_t* marker : {L" - YouTube Music", L" - YouTube", L" | SoundCloud", L" \u2022 Spotify"}) {
+                if (const auto pos = t.find(marker); pos != std::wstring::npos && pos > 0) {
+                    std::wstring clean = t.substr(0, pos);
+                    if (clean != L"YouTube" && clean != L"YouTube Music") {
+                        c->song = clean;
+                        c->hwnd = h;
+                        return FALSE;
+                    }
+                }
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    if (ctx.song.size() > 34)
+        ctx.song = ctx.song.substr(0, 33) + L"\u2026";
+    g_nowPlaying = std::move(ctx.song);
+    g_mediaHwnd  = ctx.hwnd;
+}
+
 // Refreshes one bar's state from the core. The bar asks for the workspace and
 // layout of its own monitor so a multi-monitor setup shows the right
 // indicator, falling back to the global view if the core does not know the
 // point (e.g. an older build).
-void queryCore(Bar& bar) {
-    const ULONGLONG now = GetTickCount64();
-    if (now - bar.lastQuery < kQueryIntervalMs)
+// Real-time lock-free state read via shared memory (hyprwin_api.dll).
+// Never touches the named pipe for reads, eliminating IPC disconnects and lag.
+void queryCore(Bar& bar, bool /*force*/ = false) {
+    HyprwinState st{};
+    if (!hyprwin_client_read(&st)) {
+        // Core may have started after the bar: attempt instant reconnect.
+        if (!hyprwin_client_connect() || !hyprwin_client_read(&st)) {
+            if (++bar.missedPolls >= 5) {
+                bar.online    = false;
+                bar.workspace = 1;
+                bar.layout    = "-";
+            }
+            return;
+        }
+    }
+
+    bar.missedPolls = 0;
+    bar.online      = true;
+    if (st.workspace >= 1 && st.workspace <= kWorkspaceCount)
+        bar.workspace = st.workspace;
+    if (st.layout[0])
+        bar.layout = st.layout;
+    g_tiling = (st.tiling != 0);
+
+    // Keep theme colors synced in real time from shared memory.
+    g_config.theme.bg        = st.themeBg;
+    g_config.theme.fg        = st.themeFg;
+    g_config.theme.accent    = st.themeAccent;
+    g_config.theme.barBg     = st.themeBarBg;
+    g_config.theme.barFg     = st.themeBarFg;
+    g_config.theme.barActive = st.themeBarActive;
+}
+
+UINT appBarEdge() {
+    if (g_config.barEdge == "bottom") return ABE_BOTTOM;
+    if (g_config.barEdge == "left")   return ABE_LEFT;
+    if (g_config.barEdge == "right")  return ABE_RIGHT;
+    return ABE_TOP;
+}
+
+void registerAppBar(Bar& bar) {
+    if (bar.appBarRegistered || !bar.hwnd)
         return;
-    bar.lastQuery = now;
+    APPBARDATA abd{};
+    abd.cbSize           = sizeof(abd);
+    abd.hWnd             = bar.hwnd;
+    abd.uCallbackMessage = kMsgAppBar;
+    if (SHAppBarMessage(ABM_NEW, &abd))
+        bar.appBarRegistered = true;
+}
 
-    std::string response;
-    RECT        rect{};
-    if (GetWindowRect(bar.hwnd, &rect)) {
-        const int x = (rect.left + rect.right) / 2;
-        const int y = (rect.top + rect.bottom) / 2;
-        response    = hw::ipc::send("getmonitor " + std::to_string(x) + " " + std::to_string(y));
-    }
-    if (response.empty())
-        response = hw::ipc::send("getoption");
-
-    bar.online = !response.empty();
-    if (!bar.online) {
-        // Core went away: drop stale values instead of showing old ones.
-        bar.workspace = 1;
-        bar.layout    = "-";
+void unregisterAppBar(Bar& bar) {
+    if (!bar.appBarRegistered || !bar.hwnd)
         return;
-    }
-
-    std::size_t start = 0;
-    while (start < response.size()) {
-        const auto        end  = response.find('\n', start);
-        const std::string line = response.substr(start, end == std::string::npos ? std::string::npos : end - start);
-        start                  = end == std::string::npos ? response.size() : end + 1;
-
-        const auto equals = line.find(" = ");
-        if (equals == std::string::npos)
-            continue;
-
-        const std::string key = line.substr(0, equals);
-        const std::string value = line.substr(equals + 3);
-
-        if (key == "general:workspace") {
-            if (const int workspace = std::atoi(value.c_str()); workspace >= 1 && workspace <= kWorkspaceCount)
-                bar.workspace = workspace;
-        } else if (key == "general:layout")
-            bar.layout = value;
-        else if (key == "general:tiling")
-            g_tiling = value == "true";
-    }
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(abd);
+    abd.hWnd   = bar.hwnd;
+    SHAppBarMessage(ABM_REMOVE, &abd);
+    bar.appBarRegistered = false;
+    bar.reservedRect     = {};
 }
 
 RECT barRectFor(const Bar& bar) {
@@ -174,140 +268,272 @@ RECT barRectFor(const Bar& bar) {
     if (!GetMonitorInfoW(bar.monitor, &info))
         return {};
 
+    // Start from rcMonitor: ABM_QUERYPOS negotiates around the Windows taskbar
+    // (when visible) and around other AppBars automatically, and docks flush
+    // to the monitor edge when the taskbar is hidden.
     const RECT monitor = info.rcMonitor;
-    const RECT work    = info.rcWork;
-    const int  size    = scale(g_config.barSize, bar.dpi);
+    const int  size    = scale(g_config.barSize + 4, bar.dpi);
 
     if (g_config.barEdge == "bottom")
-        return RECT{work.left, work.bottom - size, work.right, work.bottom};
+        return RECT{monitor.left, monitor.bottom - size, monitor.right, monitor.bottom};
     if (g_config.barEdge == "left")
-        return RECT{work.left, monitor.top, work.left + size, monitor.bottom};
+        return RECT{monitor.left, monitor.top, monitor.left + size, monitor.bottom};
     if (g_config.barEdge == "right")
-        return RECT{work.right - size, monitor.top, work.right, monitor.bottom};
-    return RECT{work.left, work.top, work.right, work.top + size};
+        return RECT{monitor.right - size, monitor.top, monitor.right, monitor.bottom};
+    return RECT{monitor.left, monitor.top, monitor.right, monitor.top + size};
+}
+
+bool monitorHasFullscreenApp(HMONITOR monitor) {
+    const HWND fg = GetForegroundWindow();
+    if (!fg || !IsWindowVisible(fg) || IsIconic(fg))
+        return false;
+    if (MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != monitor)
+        return false;
+
+    wchar_t cls[64]{};
+    GetClassNameW(fg, cls, static_cast<int>(std::size(cls)));
+    if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 || wcscmp(cls, kBarWindowClass) == 0 ||
+        wcscmp(cls, L"HyprwinShellWindow") == 0 || wcscmp(cls, L"HyprwinSearchWindow") == 0)
+        return false;
+
+    RECT wr{};
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetWindowRect(fg, &wr) || !GetMonitorInfoW(monitor, &mi))
+        return false;
+
+    const RECT& m = mi.rcMonitor;
+    return wr.left <= m.left + 2 && wr.top <= m.top + 2 && wr.right >= m.right - 2 && wr.bottom >= m.bottom - 2;
+}
+
+void sendMediaKey(WORD vk) {
+    INPUT inputs[2]{};
+    inputs[0].type       = INPUT_KEYBOARD;
+    inputs[0].ki.wVk     = vk;
+    inputs[1].type       = INPUT_KEYBOARD;
+    inputs[1].ki.wVk     = vk;
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, inputs, sizeof(INPUT));
+}
+
+void applyBarDwmStyle(HWND hwnd) {
+    if (!hwnd)
+        return;
+    const DWORD    round  = 2; // DWMWCP_ROUND
+    const COLORREF border = RGB((g_config.theme.barActive >> 16) & 0xFF, (g_config.theme.barActive >> 8) & 0xFF,
+                                g_config.theme.barActive & 0xFF);
+    DwmSetWindowAttribute(hwnd, 33, &round, sizeof(round));
+    DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
 }
 
 void positionBar(Bar& bar) {
-    const RECT target = barRectFor(bar);
+    if (monitorHasFullscreenApp(bar.monitor)) {
+        if (IsWindowVisible(bar.hwnd))
+            ShowWindow(bar.hwnd, SW_HIDE);
+        return;
+    }
+    if (!IsWindowVisible(bar.hwnd))
+        ShowWindow(bar.hwnd, SW_SHOWNA);
+
+    RECT target = barRectFor(bar);
+    if (bar.appBarRegistered) {
+        const bool sameRequest = bar.reservedRect.left == target.left && bar.reservedRect.top == target.top &&
+                                 bar.reservedRect.right == target.right && bar.reservedRect.bottom == target.bottom;
+        if (!sameRequest) {
+            const int  size = scale(g_config.barSize, bar.dpi);
+            const HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+            const bool taskbarHidden = g_config.shellHideTaskbar || (taskbar && !IsWindowVisible(taskbar));
+
+            APPBARDATA abd{};
+            abd.cbSize = sizeof(abd);
+            abd.hWnd   = bar.hwnd;
+            abd.uEdge  = appBarEdge();
+            abd.rc     = target;
+            SHAppBarMessage(ABM_QUERYPOS, &abd);
+
+            // When the Windows taskbar is hidden, Explorer may still hold its
+            // bottom strip in the AppBar stack; pin to the monitor edge so no
+            // residual empty band remains under the bar.
+            if (taskbarHidden && abd.uEdge == ABE_BOTTOM) {
+                abd.rc.bottom = target.bottom;
+                abd.rc.top    = target.bottom - size;
+            } else if (abd.uEdge == ABE_TOP) {
+                abd.rc.bottom = abd.rc.top + size;
+            } else if (abd.uEdge == ABE_BOTTOM) {
+                abd.rc.top = abd.rc.bottom - size;
+            } else if (abd.uEdge == ABE_LEFT) {
+                abd.rc.right = abd.rc.left + size;
+            } else if (abd.uEdge == ABE_RIGHT) {
+                abd.rc.left = abd.rc.right - size;
+            }
+
+            SHAppBarMessage(ABM_SETPOS, &abd);
+            bar.reservedRect = target;
+            target           = abd.rc;
+        } else {
+            return;
+        }
+    }
+
+    // Float the bar with small margins so rounded corners are clearly visible
+    // (Hyprland/Waybar aesthetic) while the AppBar still reserves the full edge.
+    const int marginX = scale(8, bar.dpi);
+    const int marginY = scale(4, bar.dpi);
+    const bool horiz  = g_config.barEdge == "top" || g_config.barEdge == "bottom";
+    RECT visual       = target;
+    if (horiz) {
+        visual.left  += marginX;
+        visual.right -= marginX;
+        if (g_config.barEdge == "top") {
+            visual.top    += marginY;
+            visual.bottom += marginY;
+        } else {
+            visual.top    -= marginY;
+            visual.bottom -= marginY;
+        }
+    } else {
+        visual.top    += marginX;
+        visual.bottom -= marginX;
+        if (g_config.barEdge == "left") {
+            visual.left  += marginY;
+            visual.right += marginY;
+        } else {
+            visual.left  -= marginY;
+            visual.right -= marginY;
+        }
+    }
 
     RECT current{};
-    if (GetWindowRect(bar.hwnd, &current) && current.left == target.left && current.top == target.top &&
-        current.right == target.right && current.bottom == target.bottom)
+    if (GetWindowRect(bar.hwnd, &current) && current.left == visual.left && current.top == visual.top &&
+        current.right == visual.right && current.bottom == visual.bottom)
         return;
 
-    SetWindowPos(bar.hwnd, HWND_TOPMOST, target.left, target.top, target.right - target.left, target.bottom - target.top, SWP_NOACTIVATE);
+    SetWindowPos(bar.hwnd, HWND_TOPMOST, visual.left, visual.top, visual.right - visual.left, visual.bottom - visual.top, SWP_NOACTIVATE);
+    applyBarDwmStyle(bar.hwnd);
 }
 
 void paint(Bar& bar) {
     PAINTSTRUCT paintStruct{};
-    HDC         dc = BeginPaint(bar.hwnd, &paintStruct);
+    BeginPaint(bar.hwnd, &paintStruct);
+    EndPaint(bar.hwnd, &paintStruct);
 
-    RECT client{};
-    GetClientRect(bar.hwnd, &client);
-    const int width  = client.right;
-    const int height = client.bottom;
+    using namespace hw::ui;
+    auto&       g  = bar.gui;
+    const auto& th = g_config.theme;
+    g.tk           = tokensFromTheme(th);
+    const Color bg = rgb(th.barBg), fg = rgb(th.barFg), accent = rgb(th.barActive);
+    g.tk.bgBase = bg;
+    if (!g.begin())
+        return;
 
-    if (width > 0 && height > 0 && bar.font) {
-        HDC     mem       = CreateCompatibleDC(dc);
-        HBITMAP bitmap    = CreateCompatibleBitmap(dc, width, height);
-        HGDIOBJ oldBitmap = SelectObject(mem, bitmap);
-        HGDIOBJ oldFont   = SelectObject(mem, bar.font);
+    const float W = g.width(), H = g.height();
+    const bool  vertical = H > W;
+    const float pad      = 6.f;
+    const Color dim      = mix(bg, fg, 0.4f);
 
-        const auto& theme = g_config.theme;
+    if (!vertical) {
+        // --- Left: short date + time (Hyprland Hall-of-Fame style) ---
+        const std::wstring dtLabel = g_shortDate.empty() ? g_clock : (g_shortDate + L"  " + g_clock);
+        g.text({pad + 6.f, 0.f, 165.f, H}, dtLabel, fg, type::caption + 1, true, 0);
 
-        HBRUSH background = CreateSolidBrush(rgb(theme.barBg));
-        FillRect(mem, &client, background);
-        DeleteObject(background);
-
-        SetBkMode(mem, TRANSPARENT);
-
-        const bool vertical = height > width;
-        const int  pad      = scale(5, bar.dpi);
-        const int  button   = scale(vertical ? 24 : 26, bar.dpi);
-        const int  step     = button + scale(2, bar.dpi);
-
-        int cursor = pad;
+        // --- Center: sleek workspace dots (active expands to accent capsule) ---
+        const float slotStep = 18.f;
+        const float clusterW = kWorkspaceCount * slotStep;
+        const float startX   = (W - clusterW) * 0.5f;
         for (int i = 0; i < kWorkspaceCount; ++i) {
-            RECT rect = vertical ? RECT{pad, cursor, width - pad, cursor + button} : RECT{cursor, pad, cursor + button, height - pad};
-            bar.workspaceRects[i] = rect;
+            const Rect hitR{startX + i * slotStep, 0.f, slotStep, H};
+            bar.workspaceRects[i] = hitR;
 
-            const bool active = bar.online && (i + 1 == bar.workspace);
-            if (active) {
-                RECT pill = rect;
-                InflateRect(&pill, -scale(1, bar.dpi), -scale(3, bar.dpi));
-                roundedRect(mem, pill, rgb(theme.barActive), rgb(theme.barActive), scale(7, bar.dpi));
+            const bool  active = bar.online && (i + 1 == bar.workspace);
+            const float a      = g.anim(i, active ? 1.f : 0.f);
+            const float h      = g.anim(50 + i, g.hit(hitR) ? 1.f : 0.f);
+            const float dotW   = 7.f + 9.f * a + 1.5f * h;
+            const float dotH   = 7.f + 1.f * a + 1.f * h;
+            const float cx     = hitR.x + hitR.w * 0.5f;
+            const float cy     = H * 0.5f;
+            const Rect  dot{cx - dotW * 0.5f, cy - dotH * 0.5f, dotW, dotH};
+            if (a > 0.05f) {
+                g.fill(dot, mix(fg, accent, a), dotH * 0.5f);
+            } else {
+                g.stroke(dot, mix(dim, fg, 0.45f + 0.55f * h), dotH * 0.5f, 1.3f);
             }
+        }
 
-            const COLORREF label = active ? rgb(theme.barBg) : bar.online ? rgb(theme.barFg) : mixColor(rgb(theme.barBg), rgb(theme.barFg), 40);
-            SetTextColor(mem, label);
-            const wchar_t labelText[2] = {static_cast<wchar_t>(L'0' + i + 1), L'\0'};
-            DrawTextW(mem, labelText, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        // --- Right: [♪ Now Playing]  [🔋 %]  [Control Center button] ---
+        float rightX = W - pad - 4.f;
 
+        // Control Center toggle pill
+        const Rect ccR{rightX - 30.f, 3.f, 30.f, H - 6.f};
+        bar.controlBtnRect = ccR;
+        const bool  ccOpen = g_controlCenter.isVisible();
+        const float cch    = g.anim(90, (g.hit(ccR) || ccOpen) ? 1.f : 0.f);
+        g.fill(ccR, withAlpha(accent, ccOpen ? 0.28f : (0.16f * cch)), radius::sm);
+        g.icon(ccR, fluent::kOptions, mix(fg, accent, ccOpen ? 1.f : cch), 15.f);
+        rightX = ccR.x - 6.f;
+
+        // Battery indicator (laptops)
+        if (g_hasBattery) {
+            const Rect batR{rightX - 54.f, 0.f, 54.f, H};
+            g.icon({batR.x, 0.f, 18.f, H}, fluent::kBattery, accent, 14.f);
+            g.text({batR.x + 20.f, 0.f, 34.f, H}, std::to_wstring(g_batteryPct) + L"%", fg, type::caption, false, 0);
+            rightX = batR.x - 6.f;
+        }
+
+        // Live Now Playing pill (clickable -> focuses player)
+        bar.nowPlayingRect = {};
+        if (!g_nowPlaying.empty()) {
+            const float maxNp = rightX - (startX + clusterW + 16.f);
+            const float npW   = std::min(210.f, std::max(96.f, static_cast<float>(g_nowPlaying.size()) * 6.8f + 32.f));
+            if (maxNp >= 96.f) {
+                const float finalW = std::min(npW, maxNp);
+                const Rect  np{rightX - finalW, 3.f, finalW, H - 6.f};
+                bar.nowPlayingRect = np;
+                const float nph    = g.anim(95, g.hit(np) ? 1.f : 0.f);
+                g.fill(np, withAlpha(accent, 0.12f + 0.10f * nph), radius::sm);
+                g.icon({np.x + 4.f, np.y, 18.f, np.h}, fluent::kMusicNote, accent, 13.f);
+                g.text({np.x + 24.f, np.y, np.w - 30.f, np.h}, g_nowPlaying, fg, type::caption, false, 0);
+            }
+        }
+    } else {
+        // Vertical bar: stacked workspace dots
+        const float button = 24.f, step = button + 2.f;
+        float       cursor = pad;
+        for (int i = 0; i < kWorkspaceCount; ++i) {
+            const Rect r{pad, cursor, W - 2 * pad, button};
+            bar.workspaceRects[i] = r;
+            const bool  active    = bar.online && (i + 1 == bar.workspace);
+            const float a         = g.anim(i, active ? 1.f : 0.f);
+            g.circle(W * 0.5f, r.y + r.h * 0.5f, 4.f + 2.f * a, mix(dim, accent, a));
             cursor += step;
         }
-
-        if (!vertical) {
-            // Hairline between the workspaces and the layout, then the layout
-            // name, the focused title and a bold clock.
-            const int  separatorX = cursor + pad;
-            const RECT separator{separatorX, scale(8, bar.dpi), separatorX + 1, height - scale(8, bar.dpi)};
-            HBRUSH     separatorBrush = CreateSolidBrush(mixColor(rgb(theme.barBg), rgb(theme.barFg), 22));
-            FillRect(mem, &separator, separatorBrush);
-            DeleteObject(separatorBrush);
-
-            SetTextColor(mem, mixColor(rgb(theme.barBg), rgb(theme.barFg), 70));
-            RECT layout{separatorX + scale(8, bar.dpi), pad, separatorX + scale(8, bar.dpi) + scale(72, bar.dpi), height - pad};
-            bar.layoutRect = layout;
-            const std::string layoutText = bar.online ? bar.layout : "offline";
-            DrawTextA(mem, layoutText.c_str(), -1, &layout, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-            if (!g_title.empty()) {
-                RECT title{layout.right + pad, pad, width - scale(64, bar.dpi) - pad, height - pad};
-                if (title.right > title.left) {
-                    SetTextColor(mem, rgb(theme.barFg));
-                    DrawTextW(mem, g_title.c_str(), -1, &title, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                }
-            }
-
-            HGDIOBJ oldFont = SelectObject(mem, bar.fontBold ? bar.fontBold : bar.font);
-            RECT    clock{width - scale(56, bar.dpi), pad, width - pad, height - pad};
-            SetTextColor(mem, rgb(theme.accent));
-            DrawTextW(mem, g_clock.c_str(), -1, &clock, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(mem, oldFont);
-        } else {
-            // A vertical bar has no room for a clock or the window title.
-            SetTextColor(mem, mixColor(rgb(theme.barBg), rgb(theme.barFg), 70));
-            RECT layout{pad, cursor + pad, width - pad, cursor + pad + scale(20, bar.dpi)};
-            bar.layoutRect = layout;
-            const std::string layoutText = bar.online && !bar.layout.empty() ? bar.layout.substr(0, 1) : "-";
-            DrawTextA(mem, layoutText.c_str(), -1, &layout, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-
-        BitBlt(dc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
-
-        SelectObject(mem, oldBitmap);
-        SelectObject(mem, oldFont);
-        DeleteObject(bitmap);
-        DeleteObject(mem);
+        bar.nowPlayingRect = {};
+        bar.controlBtnRect = {};
     }
 
-    EndPaint(bar.hwnd, &paintStruct);
+    const bool again = g.end();
+    if (again && !bar.frameTimer) {
+        SetTimer(bar.hwnd, kFrameTimerId, 16, nullptr);
+        bar.frameTimer = true;
+    } else if (!again && bar.frameTimer) {
+        KillTimer(bar.hwnd, kFrameTimerId);
+        bar.frameTimer = false;
+    }
 }
 
 void refreshAll() {
     updateTitle();
     for (const auto& bar : g_bars) {
-        queryCore(*bar);
+        queryCore(*bar, true);
         InvalidateRect(bar->hwnd, nullptr, FALSE);
     }
 }
 
 void onClick(const Bar& bar, int x, int y) {
-    const POINT point{x, y};
+    const float s = bar.gui.scale();
+    const float fx = x / s, fy = y / s;
 
     for (int i = 0; i < kWorkspaceCount; ++i) {
-        if (PtInRect(&bar.workspaceRects[i], point)) {
-            POINT screen = point;
+        if (bar.workspaceRects[i].contains(fx, fy)) {
+            POINT screen{x, y};
             ClientToScreen(bar.hwnd, &screen);
             hw::ipc::send("dispatch workspaceat " + std::to_string(i + 1) + " " + std::to_string(screen.x) + " " + std::to_string(screen.y));
             refreshAll();
@@ -315,9 +541,17 @@ void onClick(const Bar& bar, int x, int y) {
         }
     }
 
-    if (PtInRect(&bar.layoutRect, point)) {
-        hw::ipc::send("dispatch layout next");
-        refreshAll();
+    if (bar.controlBtnRect.contains(fx, fy)) {
+        g_controlCenter.setNowPlaying(g_nowPlaying);
+        g_controlCenter.toggle(bar.monitor);
+        InvalidateRect(bar.hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (bar.nowPlayingRect.contains(fx, fy) && g_mediaHwnd && IsWindow(g_mediaHwnd)) {
+        if (IsIconic(g_mediaHwnd))
+            ShowWindow(g_mediaHwnd, SW_RESTORE);
+        SetForegroundWindow(g_mediaHwnd);
     }
 }
 
@@ -343,7 +577,6 @@ void showMenu(Bar& bar) {
     AppendMenuW(menu, MF_STRING, CMD_SETTINGS, L"Hyprwin Settings");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g_tiling ? MF_CHECKED : 0), CMD_TILING, L"Tiling");
-    AppendMenuW(menu, MF_STRING, CMD_LAYOUT, L"Layout: next");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, CMD_QUIT_BAR, L"Quit bar");
     AppendMenuW(menu, MF_STRING, CMD_QUIT_ALL, L"Quit Hyprwin");
@@ -391,13 +624,17 @@ void createBar(HMONITOR monitor) {
         return;
 
     bar->dpi  = GetDpiForWindow(bar->hwnd);
-    bar->font = CreateFontW(-scale(11, bar->dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    bar->fontBold = CreateFontW(-scale(11, bar->dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    bar->gui.init(bar->hwnd);
+    bar->gui.resize();
+    {
+        BOOL anim = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
+        bar->gui.reduceMotion = !anim;
+    }
     SetTimer(bar->hwnd, kTimerId, kTickMs, nullptr);
 
-    positionBar(*bar); // re-run now that the real DPI is known
+    registerAppBar(*bar);
+    positionBar(*bar); // re-run now that the real DPI is known and AppBar is registered
     queryCore(*bar);
 
     // WS_POPUP without WS_VISIBLE stays hidden: positionBar() only moves the
@@ -410,11 +647,8 @@ void createBar(HMONITOR monitor) {
 void destroyBars() {
     for (const auto& bar : g_bars) {
         KillTimer(bar->hwnd, kTimerId);
+        unregisterAppBar(*bar);
         DestroyWindow(bar->hwnd);
-        if (bar->font)
-            DeleteObject(bar->font);
-        if (bar->fontBold)
-            DeleteObject(bar->fontBold);
     }
     g_bars.clear();
 }
@@ -447,12 +681,16 @@ void reloadConfigIfChanged() {
 
     for (const auto& bar : g_bars)
         positionBar(*bar);
+    g_dock.setConfig(g_config);
+    g_controlCenter.setConfig(g_config);
 }
 
 void onTick() {
     reloadConfigIfChanged();
     updateClock();
     updateTitle();
+    updateNowPlaying();
+    g_controlCenter.setNowPlaying(g_nowPlaying);
 
     for (const auto& bar : g_bars) {
         queryCore(*bar);
@@ -477,9 +715,35 @@ LRESULT CALLBACK barWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
                 paint(*bar);
             return 0;
         case WM_ERASEBKGND: return 1;
+        case WM_SIZE:
+            if (bar)
+                bar->gui.resize();
+            return 0;
+        case WM_MOUSEMOVE:
+            if (bar) {
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&track);
+                bar->gui.mx = GET_X_LPARAM(lParam) / bar->gui.scale();
+                bar->gui.my = GET_Y_LPARAM(lParam) / bar->gui.scale();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_MOUSELEAVE:
+            if (bar) {
+                bar->gui.mx = bar->gui.my = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
         case WM_LBUTTONUP:
             if (bar)
                 onClick(*bar, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+        case WM_MOUSEWHEEL:
+            if (bar) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                if (delta > 0) sendMediaKey(VK_VOLUME_UP);
+                else if (delta < 0) sendMediaKey(VK_VOLUME_DOWN);
+            }
             return 0;
         case WM_RBUTTONUP:
             if (bar)
@@ -488,6 +752,10 @@ LRESULT CALLBACK barWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         case WM_TIMER:
             if (wParam == kTimerId) {
                 onTick();
+                return 0;
+            }
+            if (wParam == kFrameTimerId) {
+                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
             break;
@@ -499,7 +767,20 @@ LRESULT CALLBACK barWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         case kMsgRecreate:
             recreateBars();
             return 0;
-        case WM_DESTROY: return 0;
+        case kMsgAppBar:
+            if (bar) {
+                if (wParam == ABN_POSCHANGED) {
+                    bar->reservedRect = {};
+                    positionBar(*bar);
+                } else if (wParam == ABN_FULLSCREENAPP) {
+                    ShowWindow(bar->hwnd, lParam ? SW_HIDE : SW_SHOWNA);
+                }
+            }
+            return 0;
+        case WM_DESTROY:
+            if (bar)
+                unregisterAppBar(*bar);
+            return 0;
         default: break;
     }
 
@@ -530,16 +811,41 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 1;
 
     recreateBars();
+    updateNowPlaying();
+
+    // Floating macOS-style expandable Dock (auto-reveals on bottom edge or when all windows are minimized).
+    g_dock.onOpenSettings = []() { launchSettings(); };
+    g_dock.create(instance);
+    g_dock.setConfig(g_config);
+
+    // Floating Hyprland-style Control Center (Wi-Fi, Bluetooth, Battery, Sliders, Music, Power).
+    g_controlCenter.onMediaKey    = [](WORD vk) { sendMediaKey(vk); };
+    g_controlCenter.onFocusPlayer = []() {
+        if (g_mediaHwnd && IsWindow(g_mediaHwnd)) {
+            if (IsIconic(g_mediaHwnd))
+                ShowWindow(g_mediaHwnd, SW_RESTORE);
+            SetForegroundWindow(g_mediaHwnd);
+        }
+    };
+    g_controlCenter.create(instance);
+    g_controlCenter.setConfig(g_config);
+    g_controlCenter.setNowPlaying(g_nowPlaying);
+    {
+        BOOL anim = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
+        g_dock.setReduceMotion(!anim);
+        g_controlCenter.setReduceMotion(!anim);
+    }
 
     // Real-time refresh: the core signals every state change through the
-    // shared API. The 1 s timer stays for the clock and as a fallback.
+    // shared API. Re-checks the event handle on each loop so reconnects are instant.
     hyprwin_client_connect();
-    HANDLE      apiEvent = static_cast<HANDLE>(hyprwin_client_event());
-    const DWORD apiEventCount = apiEvent ? 1 : 0;
 
     MSG message{};
     for (;;) {
-        const DWORD wait = MsgWaitForMultipleObjectsEx(apiEventCount, &apiEvent, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        HANDLE      apiEvent      = static_cast<HANDLE>(hyprwin_client_event());
+        const DWORD apiEventCount = apiEvent ? 1 : 0;
+        const DWORD wait          = MsgWaitForMultipleObjectsEx(apiEventCount, &apiEvent, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 
         if (apiEventCount && wait == WAIT_OBJECT_0) {
             refreshAll();
@@ -564,6 +870,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     hyprwin_client_disconnect();
+    g_controlCenter.destroy();
+    g_dock.destroy();
     destroyBars();
     return 0;
 }

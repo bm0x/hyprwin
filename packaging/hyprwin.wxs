@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="UTF-8"?>
+﻿<?xml version="1.0" encoding="UTF-8"?>
 <!--
   Hyprwin installer (WiX Toolset v3.14, per-user: no admin rights needed).
   Built by build.cmd:   candle -arch x64 -dVersion=... packaging\hyprwin.wxs
@@ -6,7 +6,7 @@
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <?ifndef Version ?>
-    <?define Version = "0.2.0" ?>
+    <?define Version = "0.3.0" ?>
   <?endif?>
 
   <Product Id="*"
@@ -35,7 +35,9 @@
     <UIRef Id="WixUI_Minimal" />
 
     <Feature Id="ProductFeature" Title="Hyprwin" Level="1">
+      <ComponentGroupRef Id="LauncherComponents" />
       <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="FontComponents" />
       <ComponentGroupRef Id="ShortcutComponents" />
     </Feature>
   </Product>
@@ -43,8 +45,13 @@
   <Fragment>
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
-        <Directory Id="INSTALLFOLDER" Name="Hyprwin" />
+        <Directory Id="INSTALLFOLDER" Name="Hyprwin">
+          <Directory Id="BINDIR" Name="bin">
+            <Directory Id="FONTSDIR" Name="fonts" />
+          </Directory>
+        </Directory>
       </Directory>
+      <Directory Id="DesktopFolder" Name="Desktop" />
       <Directory Id="ProgramMenuFolder">
         <Directory Id="ApplicationProgramsFolder" Name="Hyprwin" />
       </Directory>
@@ -58,7 +65,26 @@
     value under HKCU\Software\Hyprwin\Components.
   -->
   <Fragment>
-    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+    <ComponentGroup Id="LauncherComponents" Directory="INSTALLFOLDER">
+      <!-- Single user-facing executable; launches the suite from bin\. -->
+      <Component Id="HyprwinLauncher" Guid="A1B2C3D4-5E6F-47A8-9B0C-1D2E3F4A5B6C">
+        <File Id="hyprwinLauncherExe" Name="Hyprwin.exe" Source="build\HyprwinLauncher.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Launcher" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="ProjectDocs" Guid="6FBC8176-4093-42CF-D16A-7E5DC01C9F66" NeverOverwrite="yes">
+        <File Id="readmeFile" Source="README.md" />
+        <File Id="licenseFile" Source="LICENSE" />
+        <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Docs" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFile Id="RemoveInstallFolderFiles" Name="*.*" On="uninstall" />
+        <RemoveFolder Id="RemoveInstallFolderDir" On="uninstall" />
+        <RemoveRegistryKey Id="RemoveHyprwinKeys" Root="HKCU" Key="Software\Hyprwin" Action="removeOnUninstall" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <!-- Internal suite binaries live under bin\ (hidden from user-level shortcuts). -->
+  <Fragment>
+    <ComponentGroup Id="ProductComponents" Directory="BINDIR">
       <Component Id="HyprwinCore" Guid="1A6F3C21-9B4E-4D7A-8C15-2F0E7B6D4A11">
         <File Id="hyprwinExe" Source="build\hyprwin.exe" />
         <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Core" Type="integer" Value="1" KeyPath="yes" />
@@ -87,47 +113,52 @@
       <Component Id="SampleConfig" Guid="5EAB7065-5F82-41BE-C059-6D4CBF0B8E55" NeverOverwrite="yes">
         <File Id="hyprwinConf" Source="config\hyprwin.conf" />
         <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="SampleConfig" Type="integer" Value="1" KeyPath="yes" />
-      </Component>
-      <Component Id="ProjectDocs" Guid="6FBC8176-4093-42CF-D16A-7E5DC01C9F66" NeverOverwrite="yes">
-        <File Id="readmeFile" Source="README.md" />
-        <File Id="licenseFile" Source="LICENSE" />
-        <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Docs" Type="integer" Value="1" KeyPath="yes" />
-        <!--
-          ICE64: user-profile folders must be gone after uninstall. RemoveFile
-          clears the files (including a hyprwin.conf written at runtime);
-          RemoveFolder is what actually deletes INSTALLFOLDER itself.
-        -->
-        <RemoveFile Id="RemoveInstallFolderFiles" Name="*.*" On="uninstall" />
-        <RemoveFolder Id="RemoveInstallFolderDir" On="uninstall" />
-        <!-- Leave no registry debris behind either. -->
-        <RemoveRegistryKey Id="RemoveHyprwinKeys" Root="HKCU" Key="Software\Hyprwin" Action="removeOnUninstall" />
+        <RemoveFile Id="RemoveBinFolderFiles" Name="*.*" On="uninstall" />
+        <RemoveFolder Id="RemoveBinFolderDir" On="uninstall" />
       </Component>
     </ComponentGroup>
   </Fragment>
 
+  <!-- JetBrainsMono Nerd Font (OFL). Loaded privately by the UI via DirectWrite; never installed system-wide. -->
   <Fragment>
-    <ComponentGroup Id="ShortcutComponents" Directory="ApplicationProgramsFolder">
-      <Component Id="StartMenuShortcuts" Guid="70CD9287-31A4-43D0-E27B-8F6ED12DA077">
+    <ComponentGroup Id="FontComponents" Directory="FONTSDIR">
+      <Component Id="BundledFonts" Guid="9C3D5F72-4A80-4B1E-A7D9-2E6F0B1C8D14">
+        <File Id="fontRegular" Source="packaging\fonts\JetBrainsMonoNerdFont-Regular.ttf" />
+        <File Id="fontMedium" Source="packaging\fonts\JetBrainsMonoNerdFont-Medium.ttf" />
+        <File Id="fontSemiBold" Source="packaging\fonts\JetBrainsMonoNerdFont-SemiBold.ttf" />
+        <File Id="fontFluent" Source="packaging\fonts\FluentSystemIcons-Regular.ttf" />
+        <File Id="fontOfl" Source="packaging\fonts\OFL.txt" />
+        <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Fonts" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFile Id="RemoveFontFiles" Name="*.*" On="uninstall" />
+        <RemoveFolder Id="RemoveFontsDir" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <!-- Only one shortcut: Hyprwin on Desktop (and Start Menu) pointing to the master launcher. -->
+  <Fragment>
+    <ComponentGroup Id="ShortcutComponents">
+      <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="E1F2A3B4-C5D6-47E8-9F0A-1B2C3D4E5F6A">
+        <Shortcut Id="HyprwinDesktopShortcut"
+                  Name="Hyprwin"
+                  Description="Launch Hyprwin"
+                  Target="[INSTALLFOLDER]Hyprwin.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="HyprwinIcon" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\Hyprwin"
+                       Name="DesktopShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+      <Component Id="StartMenuShortcuts" Directory="ApplicationProgramsFolder" Guid="70CD9287-31A4-43D0-E27B-8F6ED12DA077">
         <Shortcut Id="CoreShortcut"
                   Name="Hyprwin"
-                  Description="Start the Hyprwin shell (tiling, workspaces, IPC)"
-                  Target="[INSTALLFOLDER]hyprwin.exe"
-                  WorkingDirectory="INSTALLFOLDER" />
-        <Shortcut Id="SettingsShortcut"
-                  Name="Hyprwin Settings"
-                  Description="Open the Hyprwin options panel"
-                  Target="[INSTALLFOLDER]hyprwin-settings.exe"
-                  WorkingDirectory="INSTALLFOLDER" />
-        <Shortcut Id="ShellShortcut"
-                  Name="Hyprwin Shell"
-                  Description="Open the Hyprwin shell surface (the main way to configure the system)"
-                  Target="[INSTALLFOLDER]hyprshell.exe"
-                  WorkingDirectory="INSTALLFOLDER" />
-        <Shortcut Id="BarShortcut"
-                  Name="Hyprwin Bar"
-                  Description="Start the Hyprwin bar"
-                  Target="[INSTALLFOLDER]hyprbar.exe"
-                  WorkingDirectory="INSTALLFOLDER" />
+                  Description="Launch Hyprwin"
+                  Target="[INSTALLFOLDER]Hyprwin.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="HyprwinIcon" />
         <RemoveFolder Id="ApplicationProgramsFolderRemove" On="uninstall" />
         <RegistryValue Root="HKCU"
                        Key="Software\Hyprwin"

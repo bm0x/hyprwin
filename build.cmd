@@ -13,7 +13,7 @@ rem    build.cmd get-wix    download portable WiX v3.14 to tools\wix
 rem    build.cmd clean      remove build\ and dist\
 rem ============================================================
 
-set "VERSION=0.2.0"
+set "VERSION=0.3.0"
 set "TOOLCHAIN=C:\hyprwin-tc\mingw64\bin"
 if exist "%TOOLCHAIN%\g++.exe" set "PATH=%TOOLCHAIN%;%PATH%"
 
@@ -79,25 +79,32 @@ echo [build] compiling hyprshell.exe
 g++ -std=c++20 -Wall -Wextra -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -municode -mwindows -Isrc ^
     src\shell\hyprshell.cpp src\ipc\IpcClient.cpp src\core\Config.cpp ^
     src\core\WidgetManifest.cpp ^
-    -o build\hyprshell.exe -lcomdlg32 -lshell32 -Lbuild -lhyprwin_api
+    -o build\hyprshell.exe -ld2d1 -ldwrite -ldwmapi -lole32 -luuid -lcomdlg32 -lshell32 -Lbuild -lhyprwin_api
 if errorlevel 1 exit /b 1
 
+if exist packaging\fonts xcopy /e /i /y /q packaging\fonts build\fonts >nul
 echo [build] compiling hyprbar.exe
 g++ -std=c++20 -Wall -Wextra -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -municode -mwindows -Isrc ^
     src\bar\hyprbar.cpp src\ipc\IpcClient.cpp src\core\Config.cpp ^
-    -o build\hyprbar.exe -lgdi32 -lshell32 -Lbuild -lhyprwin_api
+    -o build\hyprbar.exe -ld2d1 -ldwrite -ldwmapi -lole32 -loleaut32 -lwbemuuid -luuid -lgdi32 -lshell32 -Lbuild -lhyprwin_api
 if errorlevel 1 exit /b 1
 
 echo [build] compiling hyprwin-settings.exe
 g++ -std=c++20 -Wall -Wextra -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -municode -mwindows -Isrc ^
     src\settings\hyprwinsettings.cpp src\ipc\IpcClient.cpp src\core\Config.cpp ^
-    -o build\hyprwin-settings.exe -lcomctl32 -lcomdlg32 -lshell32
+    -o build\hyprwin-settings.exe -ld2d1 -ldwrite -ldwmapi -lcomdlg32 -lshell32 -luuid
 if errorlevel 1 exit /b 1
 
 echo [build] compiling hyprwinctl.exe
 g++ -std=c++20 -Wall -Wextra -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -Isrc ^
     tools\hyprwinctl.cpp src\ipc\IpcClient.cpp ^
     -o build\hyprwinctl.exe
+if errorlevel 1 exit /b 1
+
+echo [build] compiling HyprwinLauncher.exe
+g++ -std=c++20 -Wall -Wextra -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -static -municode -mwindows -Os -Isrc ^
+    src\launcher\launcher.cpp ^
+    -o build\HyprwinLauncher.exe -lshell32
 if errorlevel 1 exit /b 1
 
 echo [build] compiling test suites
