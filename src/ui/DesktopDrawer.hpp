@@ -153,30 +153,30 @@ private:
         items_.clear();
     }
 
-    void loadDirectory(std::filesystem::path dir) {
-        clearIcons();
-        currentDir_ = std::move(dir);
-        scroll_     = 0;
+    void scanFolderWin32(const std::filesystem::path& dir, std::vector<Item>& dirs, std::vector<Item>& files) {
+        if (dir.empty())
+            return;
+        std::wstring pattern = dir.wstring();
+        if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/')
+            pattern += L'\\';
+        pattern += L'*';
 
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        if (dir.empty() || !fs::is_directory(dir, ec))
+        WIN32_FIND_DATAW fd{};
+        HANDLE           find = FindFirstFileW(pattern.c_str(), &fd);
+        if (find == INVALID_HANDLE_VALUE)
             return;
 
-        std::vector<Item> dirs, files;
-        for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
-            if (ec) {
-                ec.clear();
+        do {
+            const std::wstring name(fd.cFileName);
+            if (name == L"." || name == L".." || lstrcmpiW(name.c_str(), L"desktop.ini") == 0)
                 continue;
-            }
-            const auto&        p    = entry.path();
-            const std::wstring name = p.filename().wstring();
-            if (name.empty() || name == L"desktop.ini")
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN)
                 continue;
 
-            Item it;
+            const std::filesystem::path p = dir / name;
+            Item                        it;
             it.path  = p;
-            it.isDir = entry.is_directory(ec);
+            it.isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             it.name  = (!it.isDir && p.extension() == L".lnk") ? p.stem().wstring() : name;
 
             SHFILEINFOW sfi{};
@@ -187,7 +187,24 @@ private:
                 dirs.push_back(std::move(it));
             else
                 files.push_back(std::move(it));
-        }
+        } while (FindNextFileW(find, &fd));
+
+        FindClose(find);
+    }
+
+    void loadDirectory(std::filesystem::path dir) {
+        clearIcons();
+        currentDir_ = std::move(dir);
+        scroll_     = 0;
+
+        if (currentDir_.empty())
+            return;
+
+        std::vector<Item> dirs, files;
+        scanFolderWin32(currentDir_, dirs, files);
+        // On the Desktop root, also include Public Desktop shortcuts (just like Windows Desktop).
+        if (activeTab_ == 0 && currentDir_ == knownFolder(FOLDERID_Desktop))
+            scanFolderWin32(knownFolder(FOLDERID_PublicDesktop), dirs, files);
 
         auto byName = [](const Item& a, const Item& b) { return lstrcmpiW(a.name.c_str(), b.name.c_str()) < 0; };
         std::sort(dirs.begin(), dirs.end(), byName);
