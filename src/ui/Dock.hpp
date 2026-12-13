@@ -41,6 +41,7 @@ public:
         HICON        hicon     = nullptr;
     };
 
+    std::function<void()> onOpenApps;
     std::function<void()> onOpenSettings;
 
     bool create(HINSTANCE instance) {
@@ -198,7 +199,7 @@ private:
                 if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 || wcscmp(cls, L"HyprwinBarWindow") == 0 ||
                     wcscmp(cls, L"HyprwinDockWindow") == 0 || wcscmp(cls, L"HyprwinClockWindow") == 0 ||
                     wcscmp(cls, L"HyprwinGuideCardWindow") == 0 || wcscmp(cls, L"HyprwinControlCenterWindow") == 0 ||
-                    wcscmp(cls, L"HyprwinSearchWindow") == 0)
+                    wcscmp(cls, L"HyprwinDesktopDrawerWindow") == 0 || wcscmp(cls, L"HyprwinSearchWindow") == 0)
                     return TRUE;
 
                 wchar_t title[128]{};
@@ -348,7 +349,7 @@ private:
         wantVisible_          = allMinimized_ || nearBottom || overDock;
 
         const UINT dpi       = GetDpiForWindow(hwnd_);
-        const int  slotCount = static_cast<int>(items_.size()) + 1;
+        const int  slotCount = static_cast<int>(items_.size()) + 2; // Apps drawer + open apps + Settings
         const int  dipW      = std::clamp(slotCount * 50 + 36, 180, 980);
         const int  dipH      = 76; // includes compact hovered-app label bar at top
         targetW_             = MulDiv(dipW, dpi, 96);
@@ -384,11 +385,24 @@ private:
         const float slotW    = 46.f;
         const float gap      = 4.f;
         const float topLabel = 18.f;
-        const int   total    = static_cast<int>(items_.size()) + 1;
+        const int   total    = static_cast<int>(items_.size()) + 2;
         const float totalW   = total * slotW + (total - 1) * gap;
         float       x        = (W - totalW) * 0.5f;
 
         std::wstring hoveredLabel;
+
+        // Apps Drawer / Launcher slot on the left end of the dock
+        appsRect_ = {x, topLabel, slotW, H - topLabel - 4.f};
+        const bool  aHot = gui_.hit(appsRect_);
+        if (aHot)
+            hoveredLabel = L"Aplicaciones y Buscador";
+        const float ah = gui_.anim(998, aHot ? 1.f : 0.f);
+        if (ah > 0.01f)
+            gui_.fill({appsRect_.x + 2, appsRect_.y + 1, appsRect_.w - 4, appsRect_.h - 9},
+                      withAlpha(gui_.tk.accent, 0.20f * ah), radius::md);
+        gui_.icon({appsRect_.x, appsRect_.y + 1, appsRect_.w, appsRect_.h - 9}, fluent::kApps,
+                  mix(gui_.tk.accent, gui_.tk.fgPrimary, 0.25f * ah), 21.f + 3.f * ah);
+        x += slotW + gap;
 
         for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
             const auto& item = items_[i];
@@ -484,6 +498,10 @@ private:
             pollVisibility();
             return;
         }
+        if (appsRect_.contains(fx, fy) && onOpenApps) {
+            onOpenApps();
+            return;
+        }
         if (settingsRect_.contains(fx, fy) && onOpenSettings)
             onOpenSettings();
     }
@@ -566,6 +584,7 @@ private:
     std::vector<HWND>             order_;
     std::vector<AppItem>          items_;
     std::vector<Rect>             slotRects_;
+    Rect                          appsRect_{};
     Rect                          settingsRect_{};
     std::map<HICON, ID2D1Bitmap*> bitmaps_;
     std::uint32_t                 bitmapGen_ = 0;

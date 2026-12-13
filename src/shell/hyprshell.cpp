@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "api/HyprwinApi.h"
+#include "ui/DesktopDrawer.hpp"
 #include "ui/Gui.hpp"
 #include "ui/GuideCard.hpp"
 #include "ui/SearchOverlay.hpp"
@@ -56,11 +57,13 @@ constexpr wchar_t kClockClass[]  = L"HyprwinClockWindow";
 constexpr wchar_t kMutexName[]   = L"Local\\hyprwin-shell-singleton";
 constexpr wchar_t kVersion[]     = L"0.3.0";
 // Another process summoned the running shell (second launch, tray, hotkey).
-constexpr UINT kMsgSummon = WM_APP + 1;
+constexpr UINT kMsgSummon     = WM_APP + 1;
+constexpr UINT kMsgOpenSearch = WM_APP + 2;
 
 constexpr UINT    kTimerId         = 1;
 constexpr int     kHotKeySearchWin = 101;
 constexpr int     kHotKeySearchAlt = 102;
+constexpr int     kHotKeyDesktop   = 103;
 constexpr UINT    kAnimTimerId  = 2; // 16 ms frames while something animates
 constexpr int     kShowAnim     = 9000;
 constexpr UINT    kTimerMs      = 500; // caret blink and clock
@@ -179,6 +182,7 @@ bool           g_animTimer = false;
 hw::ui::Gui g_gui;      // main panel
 hw::ui::Gui g_clockGui; // desktop clock
 hw::ui::SearchOverlay g_search; // spotlight search overlay
+hw::ui::DesktopDrawer g_files;  // floating Desktop / Mini File Explorer (Ctrl+Alt+D)
 hw::ui::GuideCard     g_guide;  // compact semi-transparent shortcuts guide card
 hw::ui::SettingsPanel g_settingsPanel; // shared Settings panel (matches hyprwin-settings.exe)
 
@@ -323,6 +327,7 @@ void applyTheme() {
     g_settingsPanel.config = g_config;
     g_settingsPanel.syncFromConfig();
     g_search.setTheme(g_theme);
+    g_files.setTheme(g_theme);
     g_guide.setTheme(g_theme);
     applyShellDwmFrame();
     if (g_clockWindow)
@@ -1884,6 +1889,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             setShellShown(true);
             SetForegroundWindow(hwnd);
             return 0;
+        case kMsgOpenSearch:
+            g_search.toggle();
+            return 0;
         case WM_CLOSE:
             setShellShown(false);
             return 0;
@@ -1892,11 +1900,16 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 g_search.toggle();
                 return 0;
             }
+            if (wParam == kHotKeyDesktop) {
+                g_files.toggle();
+                return 0;
+            }
             break;
         case WM_DISPLAYCHANGE:
             g_gui.resetTarget();
             g_clockGui.resetTarget();
             g_search.hide();
+            g_files.hide();
             if (g_clockWindow)
                 updateTransparentClock(g_clockWindow);
             invalidate();
@@ -1904,7 +1917,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_DESTROY:
             UnregisterHotKey(hwnd, kHotKeySearchWin);
             UnregisterHotKey(hwnd, kHotKeySearchAlt);
+            UnregisterHotKey(hwnd, kHotKeyDesktop);
             g_search.destroy();
+            g_files.destroy();
             g_guide.destroy();
             KillTimer(hwnd, kTimerId);
             if (g_clockWindow)
@@ -2045,6 +2060,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     g_search.setReduceMotion(g_gui.reduceMotion);
     RegisterHotKey(g_window, kHotKeySearchWin, MOD_WIN | MOD_NOREPEAT, VK_SPACE);
     RegisterHotKey(g_window, kHotKeySearchAlt, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE);
+
+    // Floating Desktop icons & Mini File Explorer (Ctrl+Alt+D).
+    g_files.create(instance);
+    g_files.setTheme(g_theme);
+    g_files.setReduceMotion(g_gui.reduceMotion);
+    RegisterHotKey(g_window, kHotKeyDesktop, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'D');
 
     // Compact semi-transparent shortcuts guide card (bottom-left on bare desktop).
     g_guide.onDontShowAgain = []() {

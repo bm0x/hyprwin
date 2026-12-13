@@ -120,10 +120,10 @@ private:
         struct Row { const wchar_t* keys; const wchar_t* desc; };
         static constexpr Row kRows[] = {
             {L"Ctrl+Alt+S",       L"Panel y Ajustes"},
-            {L"Ctrl+Alt+Espacio", L"Buscador global"},
+            {L"Ctrl+Alt+Espacio", L"Buscador / Apps"},
+            {L"Ctrl+Alt+D",       L"Escritorio y Archivos"},
             {L"Shift + Cursor",   L"Redimensionar / mover"},
             {L"Ctrl+Alt+1..9",    L"Cambiar workspace"},
-            {L"Ctrl+Alt+T",       L"Pausar / activar tiling"},
         };
 
         float y = 38.f;

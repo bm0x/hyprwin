@@ -69,9 +69,12 @@ struct Bar {
     bool                              online      = false;
     int                               missedPolls = 0;
     ULONGLONG                         lastQuery   = 0;
-    std::array<hw::ui::Rect, kWorkspaceCount> workspaceRects{};
-    hw::ui::Rect                              nowPlayingRect{};
-    hw::ui::Rect                              controlBtnRect{};
+    std::array<hw::ui::Rect, kWorkspaceCount>        workspaceRects{};
+    std::array<std::vector<HWND>, kWorkspaceCount>   workspaceWindows{};
+    std::map<HICON, ID2D1Bitmap*>                    iconBitmaps{};
+    std::uint32_t                                    bitmapGen = 0;
+    hw::ui::Rect                                     nowPlayingRect{};
+    hw::ui::Rect                                     controlBtnRect{};
 };
 
 std::vector<std::unique_ptr<Bar>> g_bars;
@@ -130,8 +133,9 @@ void updateTitle() {
     g_title.assign(text, static_cast<std::size_t>(std::max(0, length)));
 }
 
-// Detects active music/media playback across Spotify, YouTube / YouTube Music,
-// SoundCloud, Apple Music, VLC, Tidal, etc. from live player window titles.
+// Detects active music/media playback across Spotify, official & unofficial
+// YouTube Music desktop apps (th-ch/Pear, YTMD, PWAs), browser tabs, Cider,
+// VLC, Tidal, MusicBee, foobar2000, etc. — even when minimized or on another workspace.
 void updateNowPlaying() {
     struct Ctx {
         std::wstring song;
@@ -141,7 +145,7 @@ void updateNowPlaying() {
     EnumWindows(
         [](HWND h, LPARAM lp) -> BOOL {
             auto* c = reinterpret_cast<Ctx*>(lp);
-            if (!c->song.empty() || !IsWindowVisible(h))
+            if (!c->song.empty())
                 return TRUE;
             wchar_t title[256]{};
             const int len = GetWindowTextW(h, title, 256);
@@ -162,6 +166,29 @@ void updateNowPlaying() {
             for (auto& ch : exe)
                 ch = static_cast<wchar_t>(towlower(ch));
 
+            auto stripSuffix = [](std::wstring s, const wchar_t* suf) {
+                const std::wstring sf(suf);
+                if (s.size() > sf.size() && s.compare(s.size() - sf.size(), sf.size(), sf) == 0)
+                    s.resize(s.size() - sf.size());
+                return s;
+            };
+
+            const bool isYtmApp = exe.find(L"youtube") != std::wstring::npos || exe.find(L"ytm") != std::wstring::npos ||
+                                  exe.find(L"pear") != std::wstring::npos || exe == L"cider" || exe == L"applemusic";
+
+            if (isYtmApp) {
+                std::wstring clean = stripSuffix(t, L" - YouTube Music");
+                clean              = stripSuffix(clean, L" - YT Music");
+                clean              = stripSuffix(clean, L" - Pear Desktop");
+                if (!clean.empty() && clean != L"YouTube Music" && clean != L"YT Music" && clean != L"Pear Desktop" &&
+                    clean != L"Cider" && clean != L"Apple Music") {
+                    c->song = clean;
+                    c->hwnd = h;
+                    return FALSE;
+                }
+                return TRUE;
+            }
+
             if (exe == L"spotify") {
                 if (t != L"Spotify" && t != L"Spotify Free" && t != L"Spotify Premium" && t.find(L" - ") != std::wstring::npos) {
                     c->song = t;
@@ -170,7 +197,7 @@ void updateNowPlaying() {
                 }
                 return TRUE;
             }
-            if (exe == L"vlc" || exe == L"musicbee" || exe == L"tidal" || exe == L"foobar2000") {
+            if (exe == L"vlc" || exe == L"musicbee" || exe == L"tidal" || exe == L"foobar2000" || exe == L"aimp" || exe == L"deezer") {
                 if (t.find(L" - ") != std::wstring::npos) {
                     c->song = t.substr(0, t.rfind(L" - "));
                     c->hwnd = h;
@@ -179,10 +206,14 @@ void updateNowPlaying() {
                 return TRUE;
             }
 
-            for (const wchar_t* marker : {L" - YouTube Music", L" - YouTube", L" | SoundCloud", L" \u2022 Spotify"}) {
+            if (!IsWindowVisible(h))
+                return TRUE;
+
+            // Browser tabs & PWAs playing YouTube Music / YouTube / SoundCloud / Spotify Web
+            for (const wchar_t* marker : {L" - YouTube Music", L" - YouTube", L" | SoundCloud", L" \u2022 Spotify", L" - Spotify"}) {
                 if (const auto pos = t.find(marker); pos != std::wstring::npos && pos > 0) {
                     std::wstring clean = t.substr(0, pos);
-                    if (clean != L"YouTube" && clean != L"YouTube Music") {
+                    if (clean != L"YouTube" && clean != L"YouTube Music" && clean != L"Spotify") {
                         c->song = clean;
                         c->hwnd = h;
                         return FALSE;
@@ -234,6 +265,83 @@ void queryCore(Bar& bar, bool /*force*/ = false) {
     g_config.theme.barBg     = st.themeBarBg;
     g_config.theme.barFg     = st.themeBarFg;
     g_config.theme.barActive = st.themeBarActive;
+
+    // Populate per-workspace window lists for app-icon badges on the bar.
+    for (auto& list : bar.workspaceWindows)
+        list.clear();
+    const uint32_t count = std::min<uint32_t>(st.windowCount, HYPRWIN_MAX_TRACKED);
+    for (uint32_t i = 0; i < count; ++i) {
+        const int ws = st.windowWorkspaces[i];
+        if (ws >= 1 && ws <= kWorkspaceCount) {
+            const HWND h = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(st.windowHwnds[i]));
+            if (IsWindow(h))
+                bar.workspaceWindows[ws - 1].push_back(h);
+        }
+    }
+}
+
+void clearBarBitmaps(Bar& bar) {
+    for (auto& [k, b] : bar.iconBitmaps) {
+        if (b)
+            b->Release();
+    }
+    bar.iconBitmaps.clear();
+}
+
+HICON fetchBarWindowIcon(HWND h) {
+    HICON icon = nullptr;
+    SendMessageTimeoutW(h, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 25, reinterpret_cast<PDWORD_PTR>(&icon));
+    if (!icon)
+        icon = reinterpret_cast<HICON>(GetClassLongPtrW(h, GCLP_HICONSM));
+    if (!icon)
+        SendMessageTimeoutW(h, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 25, reinterpret_cast<PDWORD_PTR>(&icon));
+    if (!icon)
+        icon = reinterpret_cast<HICON>(GetClassLongPtrW(h, GCLP_HICON));
+    return icon;
+}
+
+ID2D1Bitmap* barBitmapForIcon(Bar& bar, HICON hicon) {
+    if (!hicon || !bar.gui.rt())
+        return nullptr;
+    if (bar.bitmapGen != bar.gui.targetGen()) {
+        clearBarBitmaps(bar);
+        bar.bitmapGen = bar.gui.targetGen();
+    }
+    if (auto it = bar.iconBitmaps.find(hicon); it != bar.iconBitmaps.end())
+        return it->second;
+
+    constexpr int kSz = 16;
+    BITMAPINFO    bmi{};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = kSz;
+    bmi.bmiHeader.biHeight      = -kSz;
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void*   bits   = nullptr;
+    HDC     screen = GetDC(nullptr);
+    HDC     memDC  = CreateCompatibleDC(screen);
+    HBITMAP dib    = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old    = SelectObject(memDC, dib);
+    if (bits)
+        std::memset(bits, 0, kSz * kSz * 4);
+    DrawIconEx(memDC, 0, 0, hicon, kSz, kSz, 0, nullptr, DI_NORMAL);
+
+    ID2D1Bitmap* bmp = nullptr;
+    if (bits) {
+        D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        bar.gui.rt()->CreateBitmap(D2D1::SizeU(kSz, kSz), bits, kSz * 4, props, &bmp);
+    }
+
+    SelectObject(memDC, old);
+    DeleteObject(dib);
+    DeleteDC(memDC);
+    ReleaseDC(nullptr, screen);
+
+    if (bmp)
+        bar.iconBitmaps[hicon] = bmp;
+    return bmp;
 }
 
 UINT appBarEdge() {
@@ -438,27 +546,71 @@ void paint(Bar& bar) {
         const std::wstring dtLabel = g_shortDate.empty() ? g_clock : (g_shortDate + L"  " + g_clock);
         g.text({pad + 6.f, 0.f, 165.f, H}, dtLabel, fg, type::caption + 1, true, 0);
 
-        // --- Center: sleek workspace dots (active expands to accent capsule) ---
-        const float slotStep = 18.f;
-        const float clusterW = kWorkspaceCount * slotStep;
-        const float startX   = (W - clusterW) * 0.5f;
+        // --- Center: workspace dots + real app icons inside occupied workspace pills ---
+        std::array<float, kWorkspaceCount> wsWidths{};
+        float                              clusterW = 0.f;
+        const float                        wsGap    = 4.f;
         for (int i = 0; i < kWorkspaceCount; ++i) {
-            const Rect hitR{startX + i * slotStep, 0.f, slotStep, H};
+            const bool active   = bar.online && (i + 1 == bar.workspace);
+            const int  nApps    = static_cast<int>(bar.workspaceWindows[i].size());
+            const int  shownApp = std::min(nApps, 4);
+            if (shownApp > 0) {
+                wsWidths[i] = 18.f + shownApp * 17.f + (nApps > 4 ? 14.f : 4.f);
+            } else {
+                wsWidths[i] = active ? 22.f : 14.f;
+            }
+            clusterW += wsWidths[i] + (i + 1 < kWorkspaceCount ? wsGap : 0.f);
+        }
+
+        const float startX = (W - clusterW) * 0.5f;
+        float       wx     = startX;
+        for (int i = 0; i < kWorkspaceCount; ++i) {
+            const Rect hitR{wx, 0.f, wsWidths[i], H};
             bar.workspaceRects[i] = hitR;
 
-            const bool  active = bar.online && (i + 1 == bar.workspace);
-            const float a      = g.anim(i, active ? 1.f : 0.f);
-            const float h      = g.anim(50 + i, g.hit(hitR) ? 1.f : 0.f);
-            const float dotW   = 7.f + 9.f * a + 1.5f * h;
-            const float dotH   = 7.f + 1.f * a + 1.f * h;
-            const float cx     = hitR.x + hitR.w * 0.5f;
-            const float cy     = H * 0.5f;
-            const Rect  dot{cx - dotW * 0.5f, cy - dotH * 0.5f, dotW, dotH};
-            if (a > 0.05f) {
-                g.fill(dot, mix(fg, accent, a), dotH * 0.5f);
+            const bool  active   = bar.online && (i + 1 == bar.workspace);
+            const auto& winList  = bar.workspaceWindows[i];
+            const int   nApps    = static_cast<int>(winList.size());
+            const int   shownApp = std::min(nApps, 4);
+            const float a        = g.anim(i, active ? 1.f : 0.f);
+            const float h        = g.anim(50 + i, g.hit(hitR) ? 1.f : 0.f);
+
+            if (shownApp > 0) {
+                const Rect pill{hitR.x, 3.f, hitR.w, H - 6.f};
+                const Color pillBg = active ? withAlpha(accent, 0.28f) : withAlpha(fg, 0.08f + 0.10f * h);
+                g.fill(pill, pillBg, radius::sm);
+                if (active)
+                    g.stroke(pill, withAlpha(accent, 0.85f), radius::sm, 1.1f);
+
+                g.text({pill.x + 2.f, pill.y, 14.f, pill.h}, std::to_wstring(i + 1), active ? accent : fg, type::caption - 0.5f, active, 1);
+
+                float ix = pill.x + 17.f;
+                const float iconSz = 14.f;
+                const float iy     = pill.y + (pill.h - iconSz) * 0.5f;
+                for (int k = 0; k < shownApp; ++k) {
+                    if (ID2D1Bitmap* bmp = barBitmapForIcon(bar, fetchBarWindowIcon(winList[k]))) {
+                        const D2D1_RECT_F dest{ix, iy, ix + iconSz, iy + iconSz};
+                        g.rt()->DrawBitmap(bmp, dest, active ? 1.f : 0.78f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    } else {
+                        g.icon({ix, iy, iconSz, iconSz}, fluent::kWindow, active ? accent : fg, 12.f);
+                    }
+                    ix += 17.f;
+                }
+                if (nApps > 4)
+                    g.text({ix - 2.f, pill.y, 16.f, pill.h}, L"+" + std::to_wstring(nApps - 4), fg, type::caption - 1.5f, false, 0);
             } else {
-                g.stroke(dot, mix(dim, fg, 0.45f + 0.55f * h), dotH * 0.5f, 1.3f);
+                const float dotW = 7.f + 9.f * a + 1.5f * h;
+                const float dotH = 7.f + 1.f * a + 1.f * h;
+                const float cx   = hitR.x + hitR.w * 0.5f;
+                const float cy   = H * 0.5f;
+                const Rect  dot{cx - dotW * 0.5f, cy - dotH * 0.5f, dotW, dotH};
+                if (a > 0.05f)
+                    g.fill(dot, mix(fg, accent, a), dotH * 0.5f);
+                else
+                    g.stroke(dot, mix(dim, fg, 0.45f + 0.55f * h), dotH * 0.5f, 1.3f);
             }
+
+            wx += wsWidths[i] + wsGap;
         }
 
         // --- Right: [♪ Now Playing]  [🔋 %]  [Control Center button] ---
@@ -649,6 +801,7 @@ void createBar(HMONITOR monitor) {
 
 void destroyBars() {
     for (const auto& bar : g_bars) {
+        clearBarBitmaps(*bar);
         if (bar->hwnd && IsWindow(bar->hwnd)) {
             KillTimer(bar->hwnd, kTimerId);
             KillTimer(bar->hwnd, kFrameTimerId);
@@ -850,6 +1003,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     updateNowPlaying();
 
     // Floating macOS-style expandable Dock (auto-reveals on bottom edge or when all windows are minimized).
+    g_dock.onOpenApps = []() {
+        if (const HWND shell = FindWindowW(L"HyprwinShellWindow", nullptr))
+            PostMessageW(shell, WM_APP + 2, 0, 0);
+    };
     g_dock.onOpenSettings = []() { launchSettings(); };
     g_dock.create(instance);
     g_dock.setConfig(g_config);

@@ -17,9 +17,10 @@ extern "C" {
 #define HYPRWIN_API __declspec(dllimport)
 #endif
 
-#define HYPRWIN_API_VERSION 1u
+#define HYPRWIN_API_VERSION 2u
 #define HYPRWIN_LAYOUT_MAX  32
 #define HYPRWIN_EDGE_MAX    16
+#define HYPRWIN_MAX_TRACKED 32
 
 // Plain old data on purpose: it crosses process boundaries as-is.
 typedef struct HyprwinState {
@@ -43,6 +44,9 @@ typedef struct HyprwinState {
     uint32_t themeBarActive;
     char     layout[HYPRWIN_LAYOUT_MAX];
     char     barEdge[HYPRWIN_EDGE_MAX];
+    uint32_t windowCount;
+    uint64_t windowHwnds[HYPRWIN_MAX_TRACKED];
+    int32_t  windowWorkspaces[HYPRWIN_MAX_TRACKED];
 } HyprwinState;
 
 // Host side: only the core process calls these.

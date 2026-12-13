@@ -33,6 +33,7 @@ namespace {
 
 constexpr wchar_t  kWindowClass[] = L"HyprwinMessageWindow";
 constexpr wchar_t  kBarWindowClass[] = L"HyprwinBarWindow"; // keep in sync with hyprwin/src/bar/hyprbar.cpp
+constexpr wchar_t  kWsPropName[]     = L"HyprwinWorkspace"; // kernel property surviving restarts/crashes
 constexpr UINT     kMsgDispatch   = WM_APP + 2;
 constexpr UINT     kMsgOption     = WM_APP + 3;
 constexpr UINT     kMsgTray       = WM_APP + 4;
@@ -484,6 +485,22 @@ void publishOptions() {
     lstrcpynA(state.layout, layout.c_str(), static_cast<int>(sizeof(state.layout)));
     lstrcpynA(state.barEdge, g_config.barEdge.c_str(), static_cast<int>(sizeof(state.barEdge)));
 
+    // Publish tracked windows and their workspace assignments so hyprbar can
+    // show real app icons inside each workspace pill in real time.
+    state.windowCount = 0;
+    for (const auto& [id, assignment] : g_windowWorkspace) {
+        if (state.windowCount >= HYPRWIN_MAX_TRACKED)
+            break;
+        const HWND hwnd = toHwnd(id);
+        if (!IsWindow(hwnd))
+            continue;
+        if (!IsWindowVisible(hwnd) && !g_hiddenByWorkspace.contains(id) && !IsIconic(hwnd))
+            continue;
+        state.windowHwnds[state.windowCount]      = static_cast<uint64_t>(id);
+        state.windowWorkspaces[state.windowCount] = assignment.second;
+        ++state.windowCount;
+    }
+
     hyprwin_host_publish(&state);
 }
 
@@ -910,11 +927,14 @@ void syncWorkspaces(bool switchingWorkspace = false) {
         }
     }
 
-    // Hide inactive workspaces, restore the ones we hid.
+    // Hide inactive workspaces, restore the ones we hid. Tag each managed
+    // window with a Win32 property so a restart/crash recovers every workspace.
     for (const auto& [id, assignment] : g_windowWorkspace) {
         const HWND hwnd = toHwnd(id);
         if (!IsWindow(hwnd))
             continue;
+
+        SetPropW(hwnd, kWsPropName, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(assignment.second)));
 
         const auto monitorIt = g_monitorStates.find(assignment.first);
         const bool active    = monitorIt != g_monitorStates.end() && monitorIt->second.activeWorkspace == assignment.second;
@@ -927,6 +947,35 @@ void syncWorkspaces(bool switchingWorkspace = false) {
             g_hiddenByWorkspace.insert(id);
         }
     }
+}
+
+// Recovers windows that were hidden on inactive workspaces before a restart or
+// unexpected crash, restoring them to their exact workspace (or showing them
+// immediately if they belong to workspace 1).
+void recoverOrphanedWindows() {
+    EnumWindows(
+        [](HWND hwnd, LPARAM) -> BOOL {
+            if (!IsWindow(hwnd))
+                return TRUE;
+            const HANDLE prop = GetPropW(hwnd, kWsPropName);
+            if (!prop)
+                return TRUE;
+
+            const int  ws  = std::clamp(static_cast<int>(reinterpret_cast<INT_PTR>(prop)), 1, 9);
+            const auto id  = toId(hwnd);
+            const auto mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+
+            g_windowWorkspace[id] = std::make_pair(mon, ws);
+            if (!IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+                if (ws == g_monitorStates[mon].activeWorkspace) {
+                    ShowWindow(hwnd, SW_SHOWNORMAL);
+                } else {
+                    g_hiddenByWorkspace.insert(id);
+                }
+            }
+            return TRUE;
+        },
+        0);
 }
 
 void focusNext(bool forward) {
@@ -1019,8 +1068,10 @@ void setTiling(bool enabled) {
 
     for (const auto id : g_hiddenByWorkspace) {
         const HWND hwnd = toHwnd(id);
-        if (IsWindow(hwnd))
+        if (IsWindow(hwnd)) {
             ShowWindow(hwnd, SW_SHOWNORMAL);
+            RemovePropW(hwnd, kWsPropName);
+        }
     }
     g_hiddenByWorkspace.clear();
 
@@ -1028,6 +1079,7 @@ void setTiling(bool enabled) {
         const HWND hwnd = toHwnd(id);
         if (!IsWindow(hwnd))
             continue;
+        RemovePropW(hwnd, kWsPropName);
         SetWindowPos(hwnd, nullptr, placement.left, placement.top, placement.right - placement.left, placement.bottom - placement.top,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         restoreWindowStyle(hwnd);
@@ -1579,6 +1631,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     g_config = hw::loadConfig(L"hyprwin.conf");
     g_tiling = g_config.tiling;
+    recoverOrphanedWindows();
     applyShellSurface();
     publishOptions();
 
@@ -1856,16 +1909,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     // are active (e.g. user quits with windows on workspaces 2..9).
     for (const auto id : g_hiddenByWorkspace) {
         const HWND hwnd = toHwnd(id);
-        if (IsWindow(hwnd))
+        if (IsWindow(hwnd)) {
             ShowWindow(hwnd, SW_SHOWNORMAL);
+            RemovePropW(hwnd, kWsPropName);
+        }
     }
     g_hiddenByWorkspace.clear();
 
     for (const auto& [id, placement] : g_originalPlacement) {
         (void)placement;
         const HWND hwnd = toHwnd(id);
-        if (IsWindow(hwnd))
+        if (IsWindow(hwnd)) {
             restoreWindowStyle(hwnd);
+            RemovePropW(hwnd, kWsPropName);
+        }
     }
 
     KillTimer(g_messageWindow, kConfigTimer);
