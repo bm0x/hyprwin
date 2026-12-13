@@ -32,11 +32,14 @@ namespace hw::ui {
 
 class AppLauncher {
 public:
+    enum class Category { Apps = 0, System = 1, Dev = 2 };
+
     struct AppEntry {
         std::wstring name;
         std::wstring lower;
         std::wstring path;
-        HICON        hicon = nullptr;
+        Category     category   = Category::Apps;
+        HICON        hicon      = nullptr;
         bool         iconLoaded = false;
     };
 
@@ -229,6 +232,41 @@ private:
         return false;
     }
 
+    static Category classifyApp(const std::wstring& lowerPath, const std::wstring& lowerName) {
+        static const wchar_t* const kSysHints[] = {
+            L"windows administrative", L"herramientas administrativas", L"windows system", L"sistema de windows",
+            L"windows powershell",     L"windows accessories",          L"accesorios de windows", L"accessibility",
+            L"accesibilidad",          L"maintenance",                  L"mantenimiento",  L"system tools",
+            L"command prompt",         L"s\u00edmbolo del sistema",     L"powershell",     L"regedit",
+            L"registry",               L"event viewer",                 L"visor de eventos", L"services",
+            L"servicios",              L"component services",           L"computer management", L"disk cleanup",
+            L"defragment",             L"resource monitor",             L"performance monitor", L"task scheduler",
+            L"windows defender",       L"firewall",                     L"odbc",           L"iscsi",
+            L"print management",       L"recovery drive",               L"system configuration", L"system information",
+            L"memory diagnostic",      L"character map",                L"mapa de caracteres", L"narrator",
+            L"magnifier",              L"on-screen keyboard",           L"speech recognition", L"steps recorder",
+            L"control panel",          L"panel de control",             L"run",            L"ejecutar",
+            L"hyper-v",                L"windows tools",                L"herramientas de windows",
+        };
+        for (const wchar_t* h : kSysHints) {
+            if (lowerPath.find(h) != std::wstring::npos || lowerName.find(h) != std::wstring::npos)
+                return Category::System;
+        }
+
+        static const wchar_t* const kDevHints[] = {
+            L"python",   L"node.js", L"git ",     L"git bash", L"git gui",  L"git cmd",
+            L"cmake",    L"mingw",   L"msys",     L"cygwin",   L"sdk",      L"x64 native",
+            L"x86 native", L"developer command", L"developer powershell", L"visual studio installer",
+            L"blend for", L"docker", L"wsl",      L"jdk",      L"java",     L"rust",
+            L"go ",      L"ruby",    L"perl",     L"anaconda", L"miniconda", L"qt ",
+        };
+        for (const wchar_t* h : kDevHints) {
+            if (lowerPath.find(h) != std::wstring::npos || lowerName.find(h) != std::wstring::npos)
+                return Category::Dev;
+        }
+        return Category::Apps;
+    }
+
     void scanFolderWin32(const std::wstring& dir, int depth, std::set<std::wstring>& seen) {
         if (dir.empty() || depth > 3)
             return;
@@ -273,9 +311,10 @@ private:
             seen.insert(lower);
 
             AppEntry e;
-            e.name  = stem;
-            e.lower = lower;
-            e.path  = full;
+            e.name     = stem;
+            e.lower    = lower;
+            e.path     = full;
+            e.category = classifyApp(toLower(full), lower);
             apps_.push_back(std::move(e));
         } while (FindNextFileW(find, &fd));
 
@@ -376,8 +415,12 @@ private:
         filtered_.clear();
         const std::wstring q = toLower(query_);
         for (std::size_t i = 0; i < apps_.size(); ++i) {
-            if (q.empty() || apps_[i].lower.find(q) != std::wstring::npos)
+            if (q.empty()) {
+                if (apps_[i].category == activeCategory_)
+                    filtered_.push_back(i);
+            } else if (apps_[i].lower.find(q) != std::wstring::npos) {
                 filtered_.push_back(i);
+            }
         }
         selected_  = filtered_.empty() ? 0 : std::clamp(selected_, 0, static_cast<int>(filtered_.size()) - 1);
         scrollRow_ = 0;
@@ -471,12 +514,26 @@ private:
             gui_.icon(clearRect_, fluent::kDismiss, hotClear ? gui_.tk.fgPrimary : gui_.tk.fgSecondary, 13.f);
         }
 
-        // Subtitle / count row
-        const std::wstring countTxt = std::to_wstring(filtered_.size()) + L" aplicaciones";
-        gui_.text({pad + 4.f, 68.f, W - 2.f * pad - 8.f, 18.f}, countTxt, gui_.tk.fgSecondary, type::caption, false, 0);
+        // Category folder pills (keeps user Apps clean; System & Dev tucked into their own folders)
+        const wchar_t* const kCatLabels[3] = {L"Aplicaciones", L"Sistema", L"Desarrollo"};
+        float                cx            = pad;
+        const float          cy            = 68.f;
+        for (int c = 0; c < 3; ++c) {
+            const float cw  = gui_.textWidth(kCatLabels[c], type::caption, true) + 24.f;
+            catRects_[c]    = {cx, cy, cw, 24.f};
+            const bool act  = query_.empty() && (static_cast<int>(activeCategory_) == c);
+            const bool chot = gui_.hit(catRects_[c]);
+            gui_.fill(catRects_[c], act ? withAlpha(gui_.tk.accent, 0.24f) : (chot ? withAlpha(gui_.tk.fgPrimary, 0.08f) : gui_.tk.bgSurface),
+                      radius::md);
+            gui_.stroke(catRects_[c], act ? gui_.tk.accent : withAlpha(gui_.tk.fgSecondary, 0.25f), radius::md, 1.f);
+            gui_.text(catRects_[c], kCatLabels[c], act ? gui_.tk.fgPrimary : gui_.tk.fgSecondary, type::caption, act, 1);
+            cx += cw + 8.f;
+        }
+        const std::wstring countTxt = std::to_wstring(filtered_.size()) + L" elementos";
+        gui_.text({cx + 8.f, cy, W - pad - cx - 8.f, 24.f}, countTxt, gui_.tk.fgSecondary, type::caption, false, 2);
 
         // Visual App Mosaic Grid (5 columns x 4 visible rows)
-        gridTop_  = 92.f;
+        gridTop_  = 100.f;
         gridLeft_ = pad;
         gridW_    = W - 2.f * pad - 10.f;
         gridH_    = H - gridTop_ - 34.f;
@@ -543,13 +600,55 @@ private:
 
         // Footer hint
         gui_.text({pad, H - 26.f, W - 2.f * pad, 18.f},
-                  L"Escribe para filtrar  \u00b7  Enter abrir  \u00b7  Rueda desplazar  \u00b7  Esc cerrar", gui_.tk.fgSecondary, type::caption,
-                  false, 1);
+                  L"Escribe para filtrar  \u00b7  Clic abrir  \u00b7  Clic derecho opciones  \u00b7  Esc cerrar", gui_.tk.fgSecondary,
+                  type::caption, false, 1);
 
         gui_.end();
 
         if (!pendingLaunch.empty())
             launchPath(pendingLaunch);
+    }
+
+    void onRightClick(float mx, float my) {
+        int hitIdx = -1;
+        for (const auto& [r, idx] : tileRects_) {
+            if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h) {
+                hitIdx = idx;
+                break;
+            }
+        }
+        if (hitIdx < 0 || static_cast<std::size_t>(hitIdx) >= filtered_.size())
+            return;
+
+        const AppEntry& app  = apps_[filtered_[static_cast<std::size_t>(hitIdx)]];
+        HMENU           menu = CreatePopupMenu();
+        if (!menu)
+            return;
+
+        AppendMenuW(menu, MF_STRING, 1, L"Abrir");
+        AppendMenuW(menu, MF_STRING, 2, L"Ejecutar como administrador");
+        AppendMenuW(menu, MF_STRING, 3, L"Abrir ubicaci\u00f3n del archivo");
+
+        POINT pt{};
+        GetCursorPos(&pt);
+        inMenu_ = true;
+        SetForegroundWindow(hwnd_);
+        const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd_, nullptr);
+        DestroyMenu(menu);
+        inMenu_ = false;
+
+        if (cmd == 1) {
+            launchPath(app.path);
+        } else if (cmd == 2) {
+            hideImmediate();
+            ShellExecuteW(nullptr, L"runas", app.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else if (cmd == 3) {
+            hideImmediate();
+            const std::wstring arg = L"/select,\"" + app.path + L"\"";
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+        } else {
+            SetFocus(hwnd_);
+        }
     }
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -585,7 +684,7 @@ private:
                 }
                 break;
             case WM_ACTIVATE:
-                if (LOWORD(wp) == WA_INACTIVE && self->opening_)
+                if (LOWORD(wp) == WA_INACTIVE && self->opening_ && !self->inMenu_)
                     self->closeAnimated();
                 else if (LOWORD(wp) != WA_INACTIVE)
                     SetFocus(hwnd);
@@ -662,6 +761,16 @@ private:
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
+                for (int c = 0; c < 3; ++c) {
+                    const Rect& cr = self->catRects_[c];
+                    if (mx >= cr.x && mx <= cr.x + cr.w && my >= cr.y && my <= cr.y + cr.h) {
+                        self->activeCategory_ = static_cast<Category>(c);
+                        self->query_.clear();
+                        self->refilter();
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                }
                 for (const auto& [r, idx] : self->tileRects_) {
                     if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h) {
                         const std::wstring p = self->apps_[self->filtered_[static_cast<std::size_t>(idx)]].path;
@@ -670,6 +779,11 @@ private:
                     }
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            case WM_RBUTTONUP: {
+                const float s = self->gui_.scale();
+                self->onRightClick(GET_X_LPARAM(lp) / s, GET_Y_LPARAM(lp) / s);
                 return 0;
             }
             default: break;
@@ -683,8 +797,11 @@ private:
     std::wstring                      query_;
     int                               selected_  = 0;
     int                               scrollRow_ = 0;
-    bool                              caretOn_   = true;
-    bool                              opening_   = false;
+    bool                              caretOn_        = true;
+    bool                              opening_        = false;
+    bool                              inMenu_         = false;
+    Category                          activeCategory_ = Category::Apps;
+    Rect                              catRects_[3]{};
     float                             anim_      = 0.f;
     int                               baseX_     = 0;
     int                               baseY_     = 0;

@@ -100,12 +100,14 @@ public:
         if (!GetMonitorInfoW(monitor, &mi))
             return;
 
-        const UINT dpi  = GetDpiForWindow(hwnd_);
-        const int  rows = std::clamp(static_cast<int>(items_.size()), 1, 7);
-        const int  w    = MulDiv(296, dpi, 96);
-        const int  h    = MulDiv(78 + rows * 34, dpi, 96);
-        const int  padX = MulDiv(12, dpi, 96);
-        const int  barH = MulDiv(config_.barSize + 12, dpi, 96);
+        const UINT dpi      = GetDpiForWindow(hwnd_);
+        scrollRow_          = 0;
+        const int totalRows = items_.empty() ? 1 : static_cast<int>((items_.size() + kCols - 1) / kCols);
+        const int visRows   = std::clamp(totalRows, 1, kMaxVisRows);
+        const int w         = MulDiv(384, dpi, 96);
+        const int h         = MulDiv(54 + visRows * 74, dpi, 96);
+        const int padX      = MulDiv(12, dpi, 96);
+        const int barH      = MulDiv(config_.barSize + 12, dpi, 96);
 
         const int x = mi.rcMonitor.right - w - padX;
         const int y = (config_.barEdge == "bottom") ? (mi.rcMonitor.bottom - h - barH) : (mi.rcMonitor.top + barH);
@@ -231,10 +233,10 @@ private:
                 app.exePath = fullPath;
                 app.hwnd    = (itHwnd != pidHwnd.end()) ? itHwnd->second : nullptr;
                 SHFILEINFOW sfi{};
-                if (SHGetFileInfoW(fullPath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON))
+                if (SHGetFileInfoW(fullPath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON))
                     app.hicon = sfi.hIcon;
                 items_.push_back(std::move(app));
-            } while (Process32NextW(snap, &pe) && items_.size() < 18);
+            } while (Process32NextW(snap, &pe) && items_.size() < 60);
         }
         CloseHandle(snap);
 
@@ -256,7 +258,7 @@ private:
         if (auto it = bitmaps_.find(hicon); it != bitmaps_.end())
             return it->second;
 
-        constexpr int kSz = 20;
+        constexpr int kSz = 36;
         BITMAPINFO    bmi{};
         bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
         bmi.bmiHeader.biWidth       = kSz;
@@ -276,6 +278,13 @@ private:
 
         ID2D1Bitmap* bmp = nullptr;
         if (bits) {
+            auto* px = static_cast<std::uint8_t*>(bits);
+            for (int i = 0; i < kSz * kSz; ++i) {
+                const std::uint8_t a = px[i * 4 + 3];
+                px[i * 4 + 0]        = static_cast<std::uint8_t>((px[i * 4 + 0] * a) / 255);
+                px[i * 4 + 1]        = static_cast<std::uint8_t>((px[i * 4 + 1] * a) / 255);
+                px[i * 4 + 2]        = static_cast<std::uint8_t>((px[i * 4 + 2] * a) / 255);
+            }
             D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
             gui_.rt()->CreateBitmap(D2D1::SizeU(kSz, kSz), bits, kSz * 4, props, &bmp);
         }
@@ -300,76 +309,96 @@ private:
         g.fill({0, 0, W, H}, g.tk.bgElevated, radius::lg);
         g.stroke({0, 0, W, H}, withAlpha(g.tk.accent, 0.45f), radius::lg, 1.2f);
 
-        g.text({14.f, 10.f, W - 28.f, 22.f}, L"Apps en segundo plano", g.tk.accent, type::body, true, 0);
+        const std::wstring header = L"Apps en segundo plano (" + std::to_wstring(items_.size()) + L")";
+        g.text({14.f, 10.f, W - 28.f, 22.f}, header, g.tk.accent, type::body, true, 0);
 
-        itemRects_.clear();
-        float y = 36.f;
+        tileRects_.clear();
+        const float gridTop  = 38.f;
+        const float gridLeft = 12.f;
+        const float gridW    = W - 30.f;
+        const float cellW    = gridW / static_cast<float>(kCols);
+        const float cellH    = 74.f;
+        const int   totRows  = items_.empty() ? 0 : static_cast<int>((items_.size() + kCols - 1) / kCols);
+        const int   visRows  = std::clamp(totRows, 1, kMaxVisRows);
+
         if (items_.empty()) {
-            g.text({14.f, y + 4.f, W - 28.f, 24.f}, L"Sin apps ocultas en segundo plano", g.tk.fgSecondary, type::caption, false, 0);
+            g.text({14.f, gridTop + 14.f, W - 28.f, 24.f}, L"Sin apps ocultas en segundo plano", g.tk.fgSecondary, type::caption, false, 1);
         } else {
-            const int vis = std::min<int>(static_cast<int>(items_.size()), 7);
-            for (int i = 0; i < vis; ++i) {
-                const Rect r{12.f, y, W - 24.f, 30.f};
-                itemRects_.push_back(r);
+            const int startIdx = scrollRow_ * kCols;
+            const int endIdx   = std::min<int>(static_cast<int>(items_.size()), startIdx + kCols * visRows);
+            for (int idx = startIdx; idx < endIdx; ++idx) {
+                const int  rel = idx - startIdx;
+                const int  row = rel / kCols;
+                const int  col = rel % kCols;
+                const Rect r{gridLeft + col * cellW + 3.f, gridTop + row * cellH + 3.f, cellW - 6.f, cellH - 6.f};
+                tileRects_.push_back({r, idx});
                 const bool hot = g.hit(r);
-                g.fill(r, hot ? withAlpha(g.tk.accent, 0.20f) : g.tk.bgSurface, radius::sm);
+                g.fill(r, hot ? withAlpha(g.tk.accent, 0.22f) : g.tk.bgSurface, radius::md);
                 if (hot)
-                    g.stroke(r, withAlpha(g.tk.accent, 0.6f), radius::sm);
+                    g.stroke(r, withAlpha(g.tk.accent, 0.65f), radius::md);
 
-                if (ID2D1Bitmap* bmp = bitmapFor(items_[i].hicon)) {
-                    const D2D1_RECT_F dest{r.x + 8.f, r.y + 6.f, r.x + 26.f, r.y + 24.f};
-                    g.rt()->DrawBitmap(bmp, dest, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                const float iconSz = 32.f;
+                const float ix     = r.x + (r.w - iconSz) * 0.5f;
+                const float iy     = r.y + 8.f;
+                if (ID2D1Bitmap* bmp = bitmapFor(items_[static_cast<std::size_t>(idx)].hicon)) {
+                    g.rt()->DrawBitmap(bmp, D2D1::RectF(ix, iy, ix + iconSz, iy + iconSz), 1.f,
+                                       D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                 } else {
-                    g.icon({r.x + 6.f, r.y + 4.f, 22.f, 22.f}, fluent::kApps, g.tk.accent, 14.f);
+                    g.icon({ix, iy, iconSz, iconSz}, fluent::kApps, g.tk.accent, 18.f);
                 }
-                g.text({r.x + 34.f, r.y, r.w - 42.f, r.h}, items_[i].name, g.tk.fgPrimary, type::caption + 0.5f, false, 0);
-                y += 34.f;
+
+                const Rect labelR{r.x + 4.f, iy + iconSz + 4.f, r.w - 8.f, r.h - (iconSz + 14.f)};
+                g.pushClip(labelR);
+                g.text(labelR, items_[static_cast<std::size_t>(idx)].name, hot ? g.tk.fgPrimary : g.tk.fgSecondary, type::caption - 0.5f,
+                       false, 1);
+                g.popClip();
+            }
+
+            // Subtle vertical scrollbar when more rows exist
+            if (totRows > kMaxVisRows) {
+                const float trackX = W - 10.f;
+                const float trackH = static_cast<float>(visRows) * cellH - 8.f;
+                const float thumbH = std::max(24.f, trackH * (static_cast<float>(kMaxVisRows) / static_cast<float>(totRows)));
+                const float frac   = static_cast<float>(scrollRow_) / static_cast<float>(totRows - kMaxVisRows);
+                const float thumbY = gridTop + 4.f + frac * (trackH - thumbH);
+                g.fill({trackX, gridTop + 4.f, 4.f, trackH}, withAlpha(g.tk.fgSecondary, 0.14f), 2.f);
+                g.fill({trackX, thumbY, 4.f, thumbH}, withAlpha(g.tk.accent, 0.65f), 2.f);
             }
         }
 
-        // Bottom button: summon native Windows 11 Tray Overflow flyout (real right-click menus!)
-        trayToggleRect_ = {12.f, H - 34.f, W - 24.f, 24.f};
-        const bool thot = g.hit(trayToggleRect_);
-        g.fill(trayToggleRect_, thot ? withAlpha(g.tk.accent, 0.24f) : g.tk.bgSurface, radius::sm);
-        g.stroke(trayToggleRect_, withAlpha(g.tk.accent, thot ? 0.8f : 0.3f), radius::sm);
-        g.text(trayToggleRect_, L"Abrir bandeja nativa (men\u00fas clic derecho)", thot ? g.tk.fgPrimary : g.tk.accent,
-               type::caption - 0.5f, true, 1);
+        g.text({14.f, H - 18.f, W - 28.f, 14.f}, L"Clic abrir  \u00b7  Clic derecho opciones  \u00b7  Rueda desplazar", g.tk.fgSecondary,
+               type::caption - 1.5f, false, 1);
 
         g.end();
     }
 
-    static void summonNativeTrayOverflow() {
-        // Temporarily ensure Shell_TrayWnd is visible so Win+B -> Space opens
-        // Windows 11's native System Tray Overflow flyout with full right-click menus.
-        if (const HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr)) {
-            if (!IsWindowVisible(tb))
-                ShowWindow(tb, SW_SHOWNA);
+    static void terminateByExePath(const std::wstring& targetPath) {
+        if (targetPath.empty())
+            return;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE)
+            return;
+        PROCESSENTRY32W pe{sizeof(pe)};
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                HANDLE q = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+                if (!q)
+                    continue;
+                wchar_t buf[MAX_PATH]{};
+                DWORD   sz = MAX_PATH;
+                if (QueryFullProcessImageNameW(q, 0, buf, &sz) && lstrcmpiW(buf, targetPath.c_str()) == 0)
+                    TerminateProcess(q, 0);
+                CloseHandle(q);
+            } while (Process32NextW(snap, &pe));
         }
-        INPUT winB[4]{};
-        winB[0].type = INPUT_KEYBOARD; winB[0].ki.wVk = VK_LWIN;
-        winB[1].type = INPUT_KEYBOARD; winB[1].ki.wVk = 'B';
-        winB[2].type = INPUT_KEYBOARD; winB[2].ki.wVk = 'B';    winB[2].ki.dwFlags = KEYEVENTF_KEYUP;
-        winB[3].type = INPUT_KEYBOARD; winB[3].ki.wVk = VK_LWIN; winB[3].ki.dwFlags = KEYEVENTF_KEYUP;
-        SendInput(4, winB, sizeof(INPUT));
-        Sleep(80);
-        INPUT sp[2]{};
-        sp[0].type = INPUT_KEYBOARD; sp[0].ki.wVk = VK_SPACE;
-        sp[1].type = INPUT_KEYBOARD; sp[1].ki.wVk = VK_SPACE; sp[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        SendInput(2, sp, sizeof(INPUT));
+        CloseHandle(snap);
     }
 
     void onLeftClick(float fx, float fy) {
-        if (trayToggleRect_.contains(fx, fy)) {
-            hide();
-            summonNativeTrayOverflow();
-            return;
-        }
-        for (std::size_t i = 0; i < itemRects_.size() && i < items_.size(); ++i) {
-            if (itemRects_[i].contains(fx, fy)) {
-                const BgApp app = items_[i];
+        for (const auto& [r, idx] : tileRects_) {
+            if (r.contains(fx, fy) && idx >= 0 && static_cast<std::size_t>(idx) < items_.size()) {
+                const BgApp app = items_[static_cast<std::size_t>(idx)];
                 hide();
-                // Single-instance tray apps (Discord, Steam, Spotify, OBS) re-open cleanly via ShellExecuteW,
-                // falling back to restoring their hidden HWND.
                 if (IsWindow(app.hwnd) && IsIconic(app.hwnd)) {
                     ShowWindow(app.hwnd, SW_RESTORE);
                     SetForegroundWindow(app.hwnd);
@@ -384,11 +413,77 @@ private:
         }
     }
 
+    void onRightClick(float fx, float fy) {
+        int hitIdx = -1;
+        for (const auto& [r, idx] : tileRects_) {
+            if (r.contains(fx, fy) && idx >= 0 && static_cast<std::size_t>(idx) < items_.size()) {
+                hitIdx = idx;
+                break;
+            }
+        }
+        if (hitIdx < 0)
+            return;
+
+        const BgApp app = items_[static_cast<std::size_t>(hitIdx)];
+        HMENU       menu = CreatePopupMenu();
+        if (!menu)
+            return;
+
+        AppendMenuW(menu, MF_STRING, 1, L"Abrir / Traer al frente");
+        if (!app.exePath.empty()) {
+            AppendMenuW(menu, MF_STRING, 2, L"Ejecutar como administrador");
+            AppendMenuW(menu, MF_STRING, 3, L"Abrir ubicaci\u00f3n del archivo");
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        if (IsWindow(app.hwnd))
+            AppendMenuW(menu, MF_STRING, 4, L"Cerrar ventana");
+        if (!app.exePath.empty())
+            AppendMenuW(menu, MF_STRING, 5, L"Finalizar proceso");
+
+        POINT pt{};
+        GetCursorPos(&pt);
+        inMenu_ = true;
+        SetForegroundWindow(hwnd_);
+        const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd_, nullptr);
+        DestroyMenu(menu);
+        inMenu_ = false;
+
+        if (cmd == 1) {
+            hide();
+            if (IsWindow(app.hwnd) && IsIconic(app.hwnd)) {
+                ShowWindow(app.hwnd, SW_RESTORE);
+                SetForegroundWindow(app.hwnd);
+            } else if (!app.exePath.empty()) {
+                ShellExecuteW(nullptr, L"open", app.exePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (IsWindow(app.hwnd)) {
+                ShowWindow(app.hwnd, SW_SHOW);
+                SetForegroundWindow(app.hwnd);
+            }
+        } else if (cmd == 2 && !app.exePath.empty()) {
+            hide();
+            ShellExecuteW(nullptr, L"runas", app.exePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else if (cmd == 3 && !app.exePath.empty()) {
+            hide();
+            const std::wstring arg = L"/select,\"" + app.exePath + L"\"";
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+        } else if (cmd == 4 && IsWindow(app.hwnd)) {
+            PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
+            Sleep(100);
+            scanBackgroundApps();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if (cmd == 5 && !app.exePath.empty()) {
+            terminateByExePath(app.exePath);
+            Sleep(120);
+            scanBackgroundApps();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+
     void onMiddleClick(float fx, float fy) {
-        for (std::size_t i = 0; i < itemRects_.size() && i < items_.size(); ++i) {
-            if (itemRects_[i].contains(fx, fy)) {
-                if (IsWindow(items_[i].hwnd))
-                    PostMessageW(items_[i].hwnd, WM_CLOSE, 0, 0);
+        for (const auto& [r, idx] : tileRects_) {
+            if (r.contains(fx, fy) && idx >= 0 && static_cast<std::size_t>(idx) < items_.size()) {
+                if (IsWindow(items_[static_cast<std::size_t>(idx)].hwnd))
+                    PostMessageW(items_[static_cast<std::size_t>(idx)].hwnd, WM_CLOSE, 0, 0);
                 scanBackgroundApps();
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return;
@@ -418,13 +513,21 @@ private:
             }
             case WM_SIZE: self->gui_.resize(); return 0;
             case WM_ACTIVATE:
-                if (LOWORD(wp) == WA_INACTIVE)
+                if (LOWORD(wp) == WA_INACTIVE && !self->inMenu_)
                     self->hide();
                 return 0;
             case WM_KEYDOWN:
                 if (wp == VK_ESCAPE)
                     self->hide();
                 return 0;
+            case WM_MOUSEWHEEL: {
+                const int totRows   = self->items_.empty() ? 0 : static_cast<int>((self->items_.size() + kCols - 1) / kCols);
+                const int maxScroll = std::max(0, totRows - kMaxVisRows);
+                const int delta     = GET_WHEEL_DELTA_WPARAM(wp);
+                self->scrollRow_    = std::clamp(self->scrollRow_ - (delta > 0 ? 1 : -1), 0, maxScroll);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             case WM_MOUSEMOVE: {
                 const float s = self->gui_.scale();
                 self->gui_.mx = GET_X_LPARAM(lp) / s;
@@ -437,6 +540,11 @@ private:
                 self->onLeftClick(GET_X_LPARAM(lp) / s, GET_Y_LPARAM(lp) / s);
                 return 0;
             }
+            case WM_RBUTTONUP: {
+                const float s = self->gui_.scale();
+                self->onRightClick(GET_X_LPARAM(lp) / s, GET_Y_LPARAM(lp) / s);
+                return 0;
+            }
             case WM_MBUTTONUP: {
                 const float s = self->gui_.scale();
                 self->onMiddleClick(GET_X_LPARAM(lp) / s, GET_Y_LPARAM(lp) / s);
@@ -447,14 +555,17 @@ private:
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
-    HWND                          hwnd_ = nullptr;
-    hw::Config                    config_;
-    Gui                           gui_;
-    std::vector<BgApp>            items_;
-    std::vector<Rect>             itemRects_;
-    Rect                          trayToggleRect_{};
-    std::map<HICON, ID2D1Bitmap*> bitmaps_;
-    std::uint32_t                 bitmapGen_ = 0;
+    static constexpr int                kCols       = 4;
+    static constexpr int                kMaxVisRows = 3;
+    HWND                                hwnd_       = nullptr;
+    hw::Config                          config_;
+    Gui                                 gui_;
+    int                                 scrollRow_  = 0;
+    bool                                inMenu_     = false;
+    std::vector<BgApp>                  items_;
+    std::vector<std::pair<Rect, int>>   tileRects_;
+    std::map<HICON, ID2D1Bitmap*>       bitmaps_;
+    std::uint32_t                       bitmapGen_  = 0;
 };
 
 } // namespace hw::ui
