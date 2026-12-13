@@ -406,22 +406,65 @@ bool monitorHasFullscreenApp(HMONITOR monitor) {
     const HWND fg = GetForegroundWindow();
     if (!fg || !IsWindowVisible(fg) || IsIconic(fg))
         return false;
+    if (GetWindowTextLengthW(fg) == 0)
+        return false;
     if (MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != monitor)
         return false;
 
     wchar_t cls[64]{};
     GetClassNameW(fg, cls, static_cast<int>(std::size(cls)));
-    if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 || wcscmp(cls, kBarWindowClass) == 0 ||
-        wcscmp(cls, L"HyprwinShellWindow") == 0 || wcscmp(cls, L"HyprwinSearchWindow") == 0)
-        return false;
+    static const wchar_t* const kIgnore[] = {
+        L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"Windows.UI.Core.CoreWindow",
+        L"HyprwinBarWindow", L"HyprwinShellWindow", L"HyprwinSearchWindow", L"HyprwinDockWindow",
+        L"HyprwinControlCenterWindow", L"HyprwinMusicPopupWindow", L"HyprwinTrayPopupWindow",
+        L"HyprwinDesktopDrawerWindow", L"HyprwinGuideCardWindow", L"HyprwinClockWindow",
+    };
+    for (const wchar_t* ign : kIgnore) {
+        if (wcscmp(cls, ign) == 0)
+            return false;
+    }
 
-    RECT wr{};
+    RECT        wr{};
     MONITORINFO mi{sizeof(mi)};
     if (!GetWindowRect(fg, &wr) || !GetMonitorInfoW(monitor, &mi))
         return false;
 
     const RECT& m = mi.rcMonitor;
-    return wr.left <= m.left + 2 && wr.top <= m.top + 2 && wr.right >= m.right - 2 && wr.bottom >= m.bottom - 2;
+    const bool  coversMonitor = wr.left <= m.left + 2 && wr.top <= m.top + 2 && wr.right >= m.right - 2 && wr.bottom >= m.bottom - 2;
+    if (!coversMonitor)
+        return false;
+
+    const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+    return (style & WS_CAPTION) != WS_CAPTION || (style & WS_POPUP) != 0;
+}
+
+void focusMediaPlayer() {
+    if (!g_mediaHwnd || !IsWindow(g_mediaHwnd))
+        return;
+
+    if (IsIconic(g_mediaHwnd))
+        ShowWindow(g_mediaHwnd, SW_RESTORE);
+    else if (!IsWindowVisible(g_mediaHwnd))
+        ShowWindow(g_mediaHwnd, SW_SHOW);
+
+    const HWND  curFg   = GetForegroundWindow();
+    const DWORD curTid  = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
+    const DWORD dstTid  = GetWindowThreadProcessId(g_mediaHwnd, nullptr);
+    const DWORD selfTid = GetCurrentThreadId();
+
+    bool attCur = false, attDst = false;
+    if (curTid && curTid != selfTid)
+        attCur = AttachThreadInput(selfTid, curTid, TRUE) != FALSE;
+    if (dstTid && dstTid != selfTid && dstTid != curTid)
+        attDst = AttachThreadInput(selfTid, dstTid, TRUE) != FALSE;
+
+    BringWindowToTop(g_mediaHwnd);
+    SetForegroundWindow(g_mediaHwnd);
+
+    if (attDst)
+        AttachThreadInput(selfTid, dstTid, FALSE);
+    if (attCur)
+        AttachThreadInput(selfTid, curTid, FALSE);
 }
 
 void sendMediaKey(WORD vk) {
@@ -1055,26 +1098,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     // Floating Hyprland-style Control Center (Wi-Fi, Bluetooth, Battery, Sliders, Music, Power).
     g_controlCenter.onMediaKey    = [](WORD vk) { sendMediaKey(vk); };
-    g_controlCenter.onFocusPlayer = []() {
-        if (g_mediaHwnd && IsWindow(g_mediaHwnd)) {
-            if (IsIconic(g_mediaHwnd))
-                ShowWindow(g_mediaHwnd, SW_RESTORE);
-            SetForegroundWindow(g_mediaHwnd);
-        }
-    };
+    g_controlCenter.onFocusPlayer = []() { focusMediaPlayer(); };
     g_controlCenter.create(instance);
     g_controlCenter.setConfig(g_config);
     g_controlCenter.setNowPlaying(g_nowPlaying);
 
     // Animated floating Music Player mini-card (toggled from Now Playing pill).
     g_musicPopup.onMediaKey    = [](WORD vk) { sendMediaKey(vk); };
-    g_musicPopup.onFocusPlayer = []() {
-        if (g_mediaHwnd && IsWindow(g_mediaHwnd)) {
-            if (IsIconic(g_mediaHwnd))
-                ShowWindow(g_mediaHwnd, SW_RESTORE);
-            SetForegroundWindow(g_mediaHwnd);
-        }
-    };
+    g_musicPopup.onFocusPlayer = []() { focusMediaPlayer(); };
     g_musicPopup.create(instance);
     g_musicPopup.setConfig(g_config);
     g_musicPopup.setNowPlaying(g_nowPlaying);

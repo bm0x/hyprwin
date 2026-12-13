@@ -172,9 +172,13 @@ private:
         const BYTE  alpha = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(eased * 242.f)), 0, 242));
         SetLayeredWindowAttributes(hwnd_, 0, alpha, LWA_ALPHA);
 
-        const UINT flags = (IsWindowVisible(hwnd_) ? SWP_NOACTIVATE : SWP_SHOWWINDOW);
-        SetWindowPos(hwnd_, HWND_TOPMOST, targetX_, curY, targetW_, targetH_, flags);
-        gui_.resize();
+        const UINT flags = (IsWindowVisible(hwnd_) ? SWP_NOACTIVATE : SWP_SHOWWINDOW) | SWP_NOSIZE;
+        if (!IsWindowVisible(hwnd_)) {
+            SetWindowPos(hwnd_, HWND_TOPMOST, targetX_, curY, targetW_, targetH_, SWP_SHOWWINDOW);
+            gui_.resize();
+        } else {
+            SetWindowPos(hwnd_, HWND_TOPMOST, targetX_, curY, 0, 0, flags);
+        }
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
@@ -188,16 +192,17 @@ private:
         g.fill({0, 0, W, H}, g.tk.bgElevated, radius::lg);
         g.stroke({0, 0, W, H}, withAlpha(g.tk.accent, 0.45f), radius::lg, 1.2f);
 
+        bool doFocusPlayer = false;
+        WORD pendingMedia  = 0;
+
         // Art tile (left) — clickable to focus player
-        const Rect art{12.f, 12.f, 76.f, 76.f};
+        const Rect  art{12.f, 12.f, 76.f, 76.f};
         const float ah = g.anim(10, g.hit(art) ? 1.f : 0.f);
         g.fill(art, withAlpha(g.tk.accent, 0.16f + 0.12f * ah), radius::md);
         g.stroke(art, withAlpha(g.tk.accent, 0.45f + 0.35f * ah), radius::md);
         g.icon(art, fluent::kMusicNote, g.tk.accent, 30.f);
-        if (clickPending_ && g.hit(art) && onFocusPlayer) {
-            onFocusPlayer();
-            closeAnimated();
-        }
+        if (clickPending_ && g.hit(art))
+            doFocusPlayer = true;
 
         // Track & artist
         std::wstring track  = nowPlaying_.empty() ? L"Sin reproducci\u00f3n" : nowPlaying_;
@@ -226,14 +231,24 @@ private:
             else if (h > 0.01f)
                 g.fill(br, withAlpha(g.tk.accent, 0.18f * h), btnSz * 0.5f);
             g.icon(br, kIcons[i], i == 1 ? g.tk.accentFg : mix(g.tk.fgPrimary, g.tk.accent, h), 16.f);
-            if (clickPending_ && g.hit(br) && onMediaKey)
-                onMediaKey(kVks[i]);
+            if (clickPending_ && g.hit(br))
+                pendingMedia = kVks[i];
         }
 
         clickPending_ = false;
         const bool animMoving = std::fabs((wantOpen_ ? 1.f : 0.f) - animT_) > 0.01f;
         const bool again      = g.end() || animMoving;
         ensureTimer(again);
+
+        // Execute actions ONLY AFTER g.end() so SetForegroundWindow / WM_ACTIVATE
+        // can never re-enter Direct2D while BeginDraw() is open.
+        if (doFocusPlayer) {
+            closeAnimated();
+            if (onFocusPlayer)
+                onFocusPlayer();
+        } else if (pendingMedia && onMediaKey) {
+            onMediaKey(pendingMedia);
+        }
     }
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

@@ -447,6 +447,12 @@ private:
         const float gap = 10.f;
         float       y   = pad;
 
+        bool        doWifi        = false;
+        bool        doBt          = false;
+        bool        doFocusPlayer = false;
+        WORD        pendingMedia  = 0;
+        int         pendingPower  = -1;
+
         // --- Row 1: Wi-Fi + Bluetooth pills ---
         {
             const float halfW = (W - 2 * pad - gap) * 0.5f;
@@ -459,7 +465,7 @@ private:
             g.icon({wifiR.x + 10.f, wifiR.y, 24.f, wifiR.h}, fluent::kWifi, g.tk.accent, 17.f);
             g.text({wifiR.x + 38.f, wifiR.y, wifiR.w - 46.f, wifiR.h}, wifiSsid_, g.tk.fgPrimary, type::caption + 0.5f, true, 0);
             if (!g.down && g.hit(wifiR) && clickPending_)
-                ShellExecuteW(nullptr, L"open", L"ms-settings:network-wifi", nullptr, nullptr, SW_SHOWNORMAL);
+                doWifi = true;
 
             const float bh = g.anim(11, g.hit(btR) ? 1.f : 0.f);
             g.fill(btR, mix(g.tk.bgSurface, g.tk.bgElevated, bh), radius::md);
@@ -467,7 +473,7 @@ private:
             g.icon({btR.x + 10.f, btR.y, 24.f, btR.h}, fluent::kBluetooth, g.tk.accent, 17.f);
             g.text({btR.x + 38.f, btR.y, btR.w - 46.f, btR.h}, L"Bluetooth", g.tk.fgPrimary, type::caption + 0.5f, true, 0);
             if (!g.down && g.hit(btR) && clickPending_)
-                ShellExecuteW(nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr, SW_SHOWNORMAL);
+                doBt = true;
 
             y += 42.f + gap;
         }
@@ -546,8 +552,8 @@ private:
             g.fill(art, withAlpha(g.tk.accent, 0.18f), radius::sm);
             g.stroke(art, withAlpha(g.tk.accent, 0.45f), radius::sm);
             g.icon(art, fluent::kMusicNote, g.tk.accent, 34.f);
-            if (!g.down && g.hit(art) && clickPending_ && onFocusPlayer)
-                onFocusPlayer();
+            if (!g.down && g.hit(art) && clickPending_)
+                doFocusPlayer = true;
 
             // Split "Artist - Song" if present
             std::wstring track  = nowPlaying_.empty() ? L"Sin reproducci\u00f3n" : nowPlaying_;
@@ -576,8 +582,8 @@ private:
                 else if (h > 0.01f)
                     g.fill(br, withAlpha(g.tk.accent, 0.18f * h), btnSz * 0.5f);
                 g.icon(br, kIcons[i], i == 1 ? g.tk.accentFg : mix(g.tk.fgPrimary, g.tk.accent, h), 16.f);
-                if (!g.down && g.hit(br) && clickPending_ && onMediaKey)
-                    onMediaKey(kVks[i]);
+                if (!g.down && g.hit(br) && clickPending_)
+                    pendingMedia = kVks[i];
             }
 
             y += cardH + gap;
@@ -602,7 +608,7 @@ private:
                 g.stroke(pr, mix(g.tk.borderSubtle, hi, h), radius::md);
                 g.icon(pr, kPowIcons[i], mix(g.tk.fgPrimary, hi, h), 19.f);
                 if (!g.down && hot && clickPending_)
-                    runPowerAction(i);
+                    pendingPower = i;
             }
 
             if (!powerHint.empty())
@@ -618,6 +624,20 @@ private:
         } else if (!again && frameTimer_) {
             KillTimer(hwnd_, kFrameTimer);
             frameTimer_ = false;
+        }
+
+        // Execute window-activating actions strictly AFTER g.end() to avoid D2D re-entrancy.
+        if (doWifi)
+            ShellExecuteW(nullptr, L"open", L"ms-settings:network-wifi", nullptr, nullptr, SW_SHOWNORMAL);
+        else if (doBt)
+            ShellExecuteW(nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr, SW_SHOWNORMAL);
+        else if (doFocusPlayer && onFocusPlayer) {
+            hide();
+            onFocusPlayer();
+        } else if (pendingMedia && onMediaKey) {
+            onMediaKey(pendingMedia);
+        } else if (pendingPower >= 0) {
+            runPowerAction(pendingPower);
         }
     }
 
