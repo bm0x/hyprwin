@@ -109,11 +109,10 @@
         <File Id="hyprwinctlExe" Source="build\hyprwinctl.exe" />
         <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="Ctl" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <!-- NeverOverwrite: an edited hyprwin.conf survives upgrades. -->
-      <Component Id="SampleConfig" Guid="5EAB7065-5F82-41BE-C059-6D4CBF0B8E55" NeverOverwrite="yes">
+      <!-- NeverOverwrite + Permanent: user's hyprwin.conf ALWAYS survives MSI upgrades/reinstalls. -->
+      <Component Id="SampleConfig" Guid="5EAB7065-5F82-41BE-C059-6D4CBF0B8E55" NeverOverwrite="yes" Permanent="yes">
         <File Id="hyprwinConf" Source="config\hyprwin.conf" />
         <RegistryValue Root="HKCU" Key="Software\Hyprwin\Components" Name="SampleConfig" Type="integer" Value="1" KeyPath="yes" />
-        <RemoveFile Id="RemoveBinFolderFiles" Name="*.*" On="uninstall" />
         <RemoveFolder Id="RemoveBinFolderDir" On="uninstall" />
       </Component>
     </ComponentGroup>

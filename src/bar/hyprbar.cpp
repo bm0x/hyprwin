@@ -178,8 +178,11 @@ void updateNowPlaying() {
 
             if (isYtmApp) {
                 std::wstring clean = stripSuffix(t, L" - YouTube Music");
+                clean              = stripSuffix(clean, L" | YouTube Music");
                 clean              = stripSuffix(clean, L" - YT Music");
+                clean              = stripSuffix(clean, L" | YT Music");
                 clean              = stripSuffix(clean, L" - Pear Desktop");
+                clean              = stripSuffix(clean, L" | YouTube");
                 if (!clean.empty() && clean != L"YouTube Music" && clean != L"YT Music" && clean != L"Pear Desktop" &&
                     clean != L"Cider" && clean != L"Apple Music") {
                     c->song = clean;
@@ -627,17 +630,17 @@ void paint(Bar& bar) {
 
         // Battery indicator (laptops)
         if (g_hasBattery) {
-            const Rect batR{rightX - 54.f, 0.f, 54.f, H};
+            const Rect batR{rightX - 58.f, 0.f, 58.f, H};
             g.icon({batR.x, 0.f, 18.f, H}, fluent::kBattery, accent, 14.f);
-            g.text({batR.x + 20.f, 0.f, 34.f, H}, std::to_wstring(g_batteryPct) + L"%", fg, type::caption, false, 0);
-            rightX = batR.x - 6.f;
+            g.text({batR.x + 20.f, 0.f, 38.f, H}, std::to_wstring(g_batteryPct) + L"%", fg, type::caption, false, 0);
+            rightX = batR.x - 10.f;
         }
 
-        // Live Now Playing pill (clickable -> focuses player)
+        // Live Now Playing pill (clickable -> focuses player; clipped strictly inside pill!)
         bar.nowPlayingRect = {};
         if (!g_nowPlaying.empty()) {
             const float maxNp = rightX - (startX + clusterW + 16.f);
-            const float npW   = std::min(210.f, std::max(96.f, static_cast<float>(g_nowPlaying.size()) * 6.8f + 32.f));
+            const float npW   = std::min(210.f, std::max(96.f, static_cast<float>(g_nowPlaying.size()) * 6.8f + 34.f));
             if (maxNp >= 96.f) {
                 const float finalW = std::min(npW, maxNp);
                 const Rect  np{rightX - finalW, 3.f, finalW, H - 6.f};
@@ -645,7 +648,10 @@ void paint(Bar& bar) {
                 const float nph    = g.anim(95, g.hit(np) ? 1.f : 0.f);
                 g.fill(np, withAlpha(accent, 0.12f + 0.10f * nph), radius::sm);
                 g.icon({np.x + 4.f, np.y, 18.f, np.h}, fluent::kMusicNote, accent, 13.f);
-                g.text({np.x + 24.f, np.y, np.w - 30.f, np.h}, g_nowPlaying, fg, type::caption, false, 0);
+                const Rect textClip{np.x + 24.f, np.y, np.w - 30.f, np.h};
+                g.pushClip(textClip);
+                g.text(textClip, g_nowPlaying, fg, type::caption, false, 0);
+                g.popClip();
             }
         }
     } else {

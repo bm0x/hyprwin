@@ -153,9 +153,9 @@ private:
         items_.clear();
     }
 
-    void loadDirectory(const std::filesystem::path& dir) {
+    void loadDirectory(std::filesystem::path dir) {
         clearIcons();
-        currentDir_ = dir;
+        currentDir_ = std::move(dir);
         scroll_     = 0;
 
         namespace fs = std::filesystem;
@@ -349,7 +349,8 @@ private:
             if (itemRects_[i].contains(fx, fy)) {
                 const auto& item = items_[itemIdx_[i]];
                 if (item.isDir) {
-                    loadDirectory(item.path);
+                    const std::filesystem::path nextDir = item.path;
+                    loadDirectory(nextDir);
                     InvalidateRect(hwnd_, nullptr, FALSE);
                 } else {
                     const std::wstring target = item.path.wstring();
