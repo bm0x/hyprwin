@@ -56,19 +56,29 @@ public:
     float scale() const { return dpi_ / 96.f; }
 
     void resize() {
-        RECT rc; GetClientRect(hwnd_, &rc);
-        dpi_ = static_cast<float>(GetDpiForWindow(hwnd_));
-        if (rt_) { rt_->SetDpi(dpi_, dpi_); rt_->Resize(D2D1_SIZE_U{UINT32(rc.right), UINT32(rc.bottom)}); }
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        RECT rc{}; GetClientRect(hwnd_, &rc);
+        if (rc.right <= 0 || rc.bottom <= 0) return;
+        dpi_ = std::max(96.f, static_cast<float>(GetDpiForWindow(hwnd_)));
+        if (rt_) {
+            rt_->SetDpi(dpi_, dpi_);
+            if (FAILED(rt_->Resize(D2D1_SIZE_U{UINT32(rc.right), UINT32(rc.bottom)})))
+                resetTarget();
+        }
         w_ = rc.right / scale(); h_ = rc.bottom / scale();
     }
+    void resetTarget() { brush_.reset(); rt_.reset(); ++targetGen_; }
+    std::uint32_t targetGen() const { return targetGen_; }
     float width() const { return w_; }
     float height() const { return h_; }
 
     // --- frame ---
     bool begin() {
+        if (!hwnd_ || !IsWindow(hwnd_) || !factory_) return false;
         if (!rt_) {
-            RECT rc; GetClientRect(hwnd_, &rc);
-            dpi_ = static_cast<float>(GetDpiForWindow(hwnd_));
+            RECT rc{}; GetClientRect(hwnd_, &rc);
+            if (rc.right <= 0 || rc.bottom <= 0) return false;
+            dpi_ = std::max(96.f, static_cast<float>(GetDpiForWindow(hwnd_)));
             D2D1_RENDER_TARGET_PROPERTIES rp{};
             rp.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
             rp.pixelFormat = {DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_UNKNOWN};
@@ -77,6 +87,7 @@ public:
             rt_->SetDpi(dpi_, dpi_);
             D2D1_COLOR_F c{1, 1, 1, 1};
             rt_->CreateSolidColorBrush(c, brush_.put());
+            ++targetGen_;
             w_ = rc.right / scale(); h_ = rc.bottom / scale();
         }
         const DWORD now = GetTickCount();
@@ -90,7 +101,7 @@ public:
 
     // Returns true when another frame is needed (animations in flight).
     bool end() {
-        if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) { brush_.reset(); rt_.reset(); }
+        if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) resetTarget();
         downEdge = false;
         if (!down) active_ = 0;
         return animating_;
@@ -328,6 +339,7 @@ private:
     DWORD last_ = 0;
     int   active_ = 0;
     bool  animating_ = false;
+    std::uint32_t targetGen_ = 0;
     std::wstring font_;
     std::wstring iconFont_;
     bool         iconBundled_ = false;

@@ -1388,6 +1388,68 @@ void handleRetile() {
     publishOptions();
 }
 
+void handleDisplayChange() {
+    // Cancel in-flight animations whose rects belong to the previous monitor topology.
+    g_windowAnims.clear();
+    if (g_animTimerActive && g_messageWindow) {
+        KillTimer(g_messageWindow, kAnimTimer);
+        g_animTimerActive = false;
+    }
+    g_shiftResizing = false;
+    g_shiftDragWin  = 0;
+
+    std::unordered_set<HMONITOR> liveMonitors;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR mon, HDC, LPRECT, LPARAM lp) -> BOOL {
+            reinterpret_cast<std::unordered_set<HMONITOR>*>(lp)->insert(mon);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&liveMonitors));
+
+    const HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (primary)
+        liveMonitors.insert(primary);
+
+    // Rescue any windows assigned to a disconnected monitor onto the primary monitor.
+    const int primaryWs = primary ? g_monitorStates[primary].activeWorkspace : 1;
+    for (auto& [id, assignment] : g_windowWorkspace) {
+        if (!liveMonitors.contains(assignment.first) && primary) {
+            assignment = std::make_pair(primary, primaryWs);
+            if (g_hiddenByWorkspace.erase(id) > 0) {
+                const HWND h = toHwnd(id);
+                if (IsWindow(h))
+                    ShowWindow(h, SW_SHOWNORMAL);
+            }
+        }
+    }
+
+    // Prune disconnected HMONITORs from g_monitorStates so nothing touches stale handles.
+    for (auto it = g_monitorStates.begin(); it != g_monitorStates.end();) {
+        if (!liveMonitors.contains(it->first))
+            it = g_monitorStates.erase(it);
+        else
+            ++it;
+    }
+
+    if (g_tiling) {
+        syncWorkspaces(true);
+        applyLayout();
+    }
+    publishOptions();
+}
+
+LONG WINAPI crashSafetyFilter(EXCEPTION_POINTERS*) {
+    // Safety net: never leave the user with hidden taskbar or stranded windows.
+    hw::platform::restoreShellSurface();
+    for (const auto id : g_hiddenByWorkspace) {
+        const HWND hwnd = toHwnd(id);
+        if (IsWindow(hwnd))
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 void CALLBACK onWinEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG, DWORD, DWORD) {
     if (g_inAnimStep || !hwnd || hwnd == g_messageWindow)
         return;
@@ -1485,6 +1547,9 @@ LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
                 return 0;
             }
             break;
+        case WM_DISPLAYCHANGE:
+            handleDisplayChange();
+            return 0;
         case WM_DESTROY:
             stopShell();
             stopBar();
@@ -1499,6 +1564,7 @@ LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    SetUnhandledExceptionFilter(crashSafetyFilter);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     SetLastError(0);

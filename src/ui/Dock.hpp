@@ -91,6 +91,13 @@ public:
 
     void setReduceMotion(bool r) { gui_.reduceMotion = r; }
 
+    void onDisplayChange() {
+        clearBitmaps();
+        gui_.resetTarget();
+        if (hwnd_ && IsWindowVisible(hwnd_))
+            pollVisibility();
+    }
+
 private:
     static constexpr UINT_PTR kPollTimer  = 1;
     static constexpr UINT_PTR kFrameTimer = 2;
@@ -364,6 +371,10 @@ private:
         gui_.tk = tokensFromTheme(config_.theme);
         if (!gui_.begin())
             return;
+        if (bitmapGen_ != gui_.targetGen()) {
+            clearBitmaps();
+            bitmapGen_ = gui_.targetGen();
+        }
 
         const float W = gui_.width(), H = gui_.height();
         gui_.fill({0, 0, W, H}, gui_.tk.bgElevated, radius::lg);
@@ -557,6 +568,7 @@ private:
     std::vector<Rect>             slotRects_;
     Rect                          settingsRect_{};
     std::map<HICON, ID2D1Bitmap*> bitmaps_;
+    std::uint32_t                 bitmapGen_ = 0;
 };
 
 } // namespace hw::ui

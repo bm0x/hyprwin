@@ -31,8 +31,10 @@
 namespace {
 
 constexpr wchar_t  kBarWindowClass[]  = L"HyprwinBarWindow"; // keep in sync with hyprwin/src/main.cpp
+constexpr wchar_t  kCtrlWindowClass[] = L"HyprwinBarController";
 constexpr UINT_PTR kTimerId           = 1;
 constexpr UINT_PTR kFrameTimerId      = 2;
+constexpr UINT_PTR kDisplayTimerId    = 3;
 constexpr UINT     kTickMs            = 1000;
 constexpr UINT     kMsgRecreate       = WM_APP + 1;
 constexpr UINT     kMsgAppBar         = WM_APP + 2;
@@ -73,6 +75,7 @@ struct Bar {
 };
 
 std::vector<std::unique_ptr<Bar>> g_bars;
+HWND                              g_ctrlHwnd = nullptr;
 hw::ui::Dock                      g_dock;
 hw::ui::ControlCenter             g_controlCenter;
 hw::Config                        g_config;
@@ -646,11 +649,21 @@ void createBar(HMONITOR monitor) {
 
 void destroyBars() {
     for (const auto& bar : g_bars) {
-        KillTimer(bar->hwnd, kTimerId);
-        unregisterAppBar(*bar);
-        DestroyWindow(bar->hwnd);
+        if (bar->hwnd && IsWindow(bar->hwnd)) {
+            KillTimer(bar->hwnd, kTimerId);
+            KillTimer(bar->hwnd, kFrameTimerId);
+            unregisterAppBar(*bar);
+            // Clear GWLP_USERDATA before DestroyWindow so late messages never dereference a freed Bar.
+            SetWindowLongPtrW(bar->hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(bar->hwnd);
+        }
     }
     g_bars.clear();
+}
+
+void scheduleDisplayRebuild() {
+    if (g_ctrlHwnd)
+        SetTimer(g_ctrlHwnd, kDisplayTimerId, 350, nullptr);
 }
 
 void recreateBars() {
@@ -760,12 +773,12 @@ LRESULT CALLBACK barWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             }
             break;
         case WM_DISPLAYCHANGE:
-            // Monitor layout changed: rebuild the set of bars. Deferred so we
-            // never destroy windows from inside their own message handler.
-            PostMessageW(hwnd, kMsgRecreate, 0, 0);
+            // Debounce display hot-plugs on the persistent controller window so
+            // bars are never destroyed from inside their own WndProc.
+            scheduleDisplayRebuild();
             return 0;
         case kMsgRecreate:
-            recreateBars();
+            scheduleDisplayRebuild();
             return 0;
         case kMsgAppBar:
             if (bar) {
@@ -784,6 +797,21 @@ LRESULT CALLBACK barWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         default: break;
     }
 
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+LRESULT CALLBACK ctrlWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_DISPLAYCHANGE) {
+        scheduleDisplayRebuild();
+        return 0;
+    }
+    if (message == WM_TIMER && wParam == kDisplayTimerId) {
+        KillTimer(hwnd, kDisplayTimerId);
+        g_controlCenter.hide();
+        g_dock.onDisplayChange();
+        recreateBars();
+        return 0;
+    }
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
@@ -809,6 +837,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     windowClass.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     if (!RegisterClassExW(&windowClass))
         return 1;
+
+    WNDCLASSEXW ctrlClass{};
+    ctrlClass.cbSize        = sizeof(ctrlClass);
+    ctrlClass.lpfnWndProc   = ctrlWindowProc;
+    ctrlClass.hInstance     = instance;
+    ctrlClass.lpszClassName = kCtrlWindowClass;
+    if (RegisterClassExW(&ctrlClass))
+        g_ctrlHwnd = CreateWindowExW(0, kCtrlWindowClass, L"HyprbarCtrl", 0, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
 
     recreateBars();
     updateNowPlaying();
@@ -873,5 +909,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     g_controlCenter.destroy();
     g_dock.destroy();
     destroyBars();
+    if (g_ctrlHwnd)
+        DestroyWindow(g_ctrlHwnd);
     return 0;
 }

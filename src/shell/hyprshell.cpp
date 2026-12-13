@@ -1893,6 +1893,14 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             break;
+        case WM_DISPLAYCHANGE:
+            g_gui.resetTarget();
+            g_clockGui.resetTarget();
+            g_search.hide();
+            if (g_clockWindow)
+                updateTransparentClock(g_clockWindow);
+            invalidate();
+            return 0;
         case WM_DESTROY:
             UnregisterHotKey(hwnd, kHotKeySearchWin);
             UnregisterHotKey(hwnd, kHotKeySearchAlt);
