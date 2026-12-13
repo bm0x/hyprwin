@@ -153,64 +153,90 @@ private:
     void scanBackgroundApps() {
         clearItems();
 
-        // Collect hidden top-level GUI windows (typical tray-minimized apps).
-        struct Ctx {
-            std::vector<BgApp>* out;
-            std::set<std::wstring> seen;
-        } ctx{&items_, {}};
-
+        // Map process IDs to any top-level window they own (for restore/close).
+        std::map<DWORD, HWND> pidHwnd;
         EnumWindows(
             [](HWND h, LPARAM lp) -> BOOL {
-                auto* c = reinterpret_cast<Ctx*>(lp);
-                if (IsWindowVisible(h) && !IsIconic(h))
-                    return TRUE; // already visible on desktop
-                if (GetWindowTextLengthW(h) == 0)
-                    return TRUE;
-                if (GetWindow(h, GW_OWNER) != nullptr)
-                    return TRUE;
+                auto* m = reinterpret_cast<std::map<DWORD, HWND>*>(lp);
+                if (GetWindow(h, GW_OWNER) == nullptr) {
+                    DWORD pid = 0;
+                    GetWindowThreadProcessId(h, &pid);
+                    if (pid && !m->contains(pid))
+                        (*m)[pid] = h;
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&pidHwnd));
 
-                DWORD pid = 0;
-                GetWindowThreadProcessId(h, &pid);
-                if (!pid)
-                    return TRUE;
-                HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        // Walk running user processes so tray-only apps with message-only or
+        // titleless windows (Tailscale, Steam, EpicGamesLauncher, Discord, etc.)
+        // are always discovered.
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE)
+            return;
+
+        std::set<std::wstring> seen;
+        PROCESSENTRY32W        pe{sizeof(pe)};
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
                 if (!proc)
-                    return TRUE;
-                wchar_t pathBuf[MAX_PATH]{};
-                DWORD   sz = MAX_PATH;
+                    continue;
+                wchar_t      pathBuf[MAX_PATH]{};
+                DWORD        sz = MAX_PATH;
                 std::wstring fullPath;
                 if (QueryFullProcessImageNameW(proc, 0, pathBuf, &sz))
                     fullPath = pathBuf;
                 CloseHandle(proc);
                 if (fullPath.empty())
-                    return TRUE;
+                    continue;
 
-                // Skip Windows system binaries in System32 / WindowsApps system hosts
                 std::wstring lowerPath = fullPath;
                 for (auto& ch : lowerPath)
                     ch = static_cast<wchar_t>(towlower(ch));
-                if (lowerPath.find(L"\\windows\\system32\\") != std::wstring::npos ||
-                    lowerPath.find(L"\\windows\\systemapps\\") != std::wstring::npos)
-                    return TRUE;
+                // Only user-installed apps (Program Files, LocalAppData, etc.), never Windows system hosts
+                if (lowerPath.find(L"\\windows\\") != std::wstring::npos)
+                    continue;
 
                 std::wstring stem = std::filesystem::path(fullPath).stem().wstring();
                 std::wstring low  = stem;
                 for (auto& ch : low)
                     ch = static_cast<wchar_t>(towlower(ch));
-                if (isSystemNoise(low) || !c->seen.insert(low).second)
-                    return TRUE;
+
+                // Skip helper/webengine/crashpad/updater background child processes
+                if (isSystemNoise(low) || low.find(L"helper") != std::wstring::npos || low.find(L"crash") != std::wstring::npos ||
+                    low.find(L"update") != std::wstring::npos || low.find(L"service") != std::wstring::npos ||
+                    low.find(L"webhelper") != std::wstring::npos || low.find(L"daemon") != std::wstring::npos ||
+                    low == L"tailscaled" || low == L"conhost" || low == L"cmd" || low == L"powershell")
+                    continue;
+
+                // Include only processes that have a window handle (GUI/tray apps) OR known tray clients
+                const bool knownTray = (low.find(L"tailscale") != std::wstring::npos || low == L"steam" ||
+                                        low.find(L"epicgames") != std::wstring::npos || low == L"discord" ||
+                                        low == L"spotify" || low == L"obs64" || low == L"onedrive" ||
+                                        low.find(L"youtube") != std::wstring::npos || low.find(L"torrent") != std::wstring::npos);
+                auto       itHwnd    = pidHwnd.find(pe.th32ProcessID);
+                if (!knownTray && itHwnd == pidHwnd.end())
+                    continue;
+                // Skip apps already visibly open on screen (those are in the Dock & workspace pills)
+                if (itHwnd != pidHwnd.end() && IsWindowVisible(itHwnd->second) && !IsIconic(itHwnd->second) &&
+                    GetWindowTextLengthW(itHwnd->second) > 0 && !knownTray)
+                    continue;
+
+                if (!seen.insert(low).second)
+                    continue;
 
                 BgApp app;
                 app.name    = stem;
                 app.exePath = fullPath;
-                app.hwnd    = h;
+                app.hwnd    = (itHwnd != pidHwnd.end()) ? itHwnd->second : nullptr;
                 SHFILEINFOW sfi{};
                 if (SHGetFileInfoW(fullPath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON))
                     app.hicon = sfi.hIcon;
-                c->out->push_back(std::move(app));
-                return c->out->size() < 16 ? TRUE : FALSE;
-            },
-            reinterpret_cast<LPARAM>(&ctx));
+                items_.push_back(std::move(app));
+            } while (Process32NextW(snap, &pe) && items_.size() < 18);
+        }
+        CloseHandle(snap);
 
         std::sort(items_.begin(), items_.end(),
                   [](const BgApp& a, const BgApp& b) { return lstrcmpiW(a.name.c_str(), b.name.c_str()) < 0; });
@@ -301,22 +327,41 @@ private:
             }
         }
 
-        // Bottom button: quick peek at native Windows taskbar/tray
+        // Bottom button: summon native Windows 11 Tray Overflow flyout (real right-click menus!)
         trayToggleRect_ = {12.f, H - 34.f, W - 24.f, 24.f};
         const bool thot = g.hit(trayToggleRect_);
-        g.fill(trayToggleRect_, thot ? withAlpha(g.tk.accent, 0.22f) : g.tk.bgSurface, radius::sm);
-        g.stroke(trayToggleRect_, g.tk.borderSubtle, radius::sm);
-        g.text(trayToggleRect_, L"Mostrar / ocultar bandeja de Windows", thot ? g.tk.fgPrimary : g.tk.fgSecondary, type::caption - 0.5f,
-               false, 1);
+        g.fill(trayToggleRect_, thot ? withAlpha(g.tk.accent, 0.24f) : g.tk.bgSurface, radius::sm);
+        g.stroke(trayToggleRect_, withAlpha(g.tk.accent, thot ? 0.8f : 0.3f), radius::sm);
+        g.text(trayToggleRect_, L"Abrir bandeja nativa (men\u00fas clic derecho)", thot ? g.tk.fgPrimary : g.tk.accent,
+               type::caption - 0.5f, true, 1);
 
         g.end();
+    }
+
+    static void summonNativeTrayOverflow() {
+        // Temporarily ensure Shell_TrayWnd is visible so Win+B -> Space opens
+        // Windows 11's native System Tray Overflow flyout with full right-click menus.
+        if (const HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+            if (!IsWindowVisible(tb))
+                ShowWindow(tb, SW_SHOWNA);
+        }
+        INPUT winB[4]{};
+        winB[0].type = INPUT_KEYBOARD; winB[0].ki.wVk = VK_LWIN;
+        winB[1].type = INPUT_KEYBOARD; winB[1].ki.wVk = 'B';
+        winB[2].type = INPUT_KEYBOARD; winB[2].ki.wVk = 'B';    winB[2].ki.dwFlags = KEYEVENTF_KEYUP;
+        winB[3].type = INPUT_KEYBOARD; winB[3].ki.wVk = VK_LWIN; winB[3].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(4, winB, sizeof(INPUT));
+        Sleep(80);
+        INPUT sp[2]{};
+        sp[0].type = INPUT_KEYBOARD; sp[0].ki.wVk = VK_SPACE;
+        sp[1].type = INPUT_KEYBOARD; sp[1].ki.wVk = VK_SPACE; sp[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, sp, sizeof(INPUT));
     }
 
     void onLeftClick(float fx, float fy) {
         if (trayToggleRect_.contains(fx, fy)) {
             hide();
-            if (const HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr))
-                ShowWindow(tb, IsWindowVisible(tb) ? SW_HIDE : SW_SHOWNA);
+            summonNativeTrayOverflow();
             return;
         }
         for (std::size_t i = 0; i < itemRects_.size() && i < items_.size(); ++i) {

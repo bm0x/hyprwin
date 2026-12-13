@@ -60,6 +60,7 @@ public:
 
     void destroy() {
         if (hwnd_) {
+            KillTimer(hwnd_, kCaretTimer);
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
         }
@@ -106,14 +107,29 @@ public:
 
         SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
         gui_.resize();
+
+        const HWND  curFg   = GetForegroundWindow();
+        const DWORD curTid  = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
+        const DWORD selfTid = GetCurrentThreadId();
+        bool        attached = false;
+        if (curTid && curTid != selfTid)
+            attached = AttachThreadInput(selfTid, curTid, TRUE) != FALSE;
+        BringWindowToTop(hwnd_);
         SetForegroundWindow(hwnd_);
         SetFocus(hwnd_);
+        if (attached)
+            AttachThreadInput(selfTid, curTid, FALSE);
+
+        caretOn_ = true;
+        SetTimer(hwnd_, kCaretTimer, 530, nullptr);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
     void hide() {
-        if (hwnd_)
+        if (hwnd_) {
+            KillTimer(hwnd_, kCaretTimer);
             ShowWindow(hwnd_, SW_HIDE);
+        }
     }
 
     HWND hwnd() const { return hwnd_; }
@@ -295,13 +311,26 @@ private:
         gui_.fill({0, 0, W, H}, gui_.tk.bgElevated, radius::lg);
         gui_.stroke({0, 0, W, H}, withAlpha(gui_.tk.accent, 0.45f), radius::lg, 1.5f);
 
-        // Search input box
+        // Search input box with live blinking vertical caret
         const Rect box{sp::lg, sp::lg, W - 2 * sp::lg, 42};
         gui_.fill(box, gui_.tk.bgBase, radius::md);
         gui_.stroke(box, gui_.tk.accent, radius::md, 1.5f);
-        const std::wstring shown = query_.empty() ? L"Buscar ventanas abiertas, apps o archivos..." : query_ + L"|";
-        gui_.text({box.x + 14, box.y, box.w - 28, box.h}, shown, query_.empty() ? gui_.tk.fgSecondary : gui_.tk.fgPrimary,
-                  type::section, false, 0);
+        const float textX = box.x + 14.f;
+        const float textW = box.w - 28.f;
+        gui_.pushClip({textX, box.y, textW, box.h});
+        if (query_.empty()) {
+            gui_.text({textX + 4.f, box.y, textW - 4.f, box.h}, L"Buscar ventanas abiertas, apps o archivos...",
+                      gui_.tk.fgSecondary, type::section, false, 0);
+            if (caretOn_)
+                gui_.fill({textX, box.y + 11.f, 2.f, 20.f}, gui_.tk.accent, 1.f);
+        } else {
+            gui_.text({textX, box.y, textW, box.h}, query_, gui_.tk.fgPrimary, type::section, false, 0);
+            if (caretOn_) {
+                const float cx = textX + gui_.textWidth(query_, type::section, false) + 1.f;
+                gui_.fill({std::min(cx, textX + textW - 2.f), box.y + 11.f, 2.f, 20.f}, gui_.tk.accent, 1.f);
+            }
+        }
+        gui_.popClip();
 
         // Results
         const float listTop = box.y + box.h + sp::md;
@@ -378,11 +407,21 @@ private:
                 return 0;
             }
             case WM_SIZE: self->gui_.resize(); return 0;
+            case WM_TIMER:
+                if (wp == kCaretTimer) {
+                    self->caretOn_ = !self->caretOn_;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                break;
             case WM_ACTIVATE:
                 if (LOWORD(wp) == WA_INACTIVE)
                     self->hide();
+                else
+                    SetFocus(hwnd);
                 return 0;
             case WM_KEYDOWN:
+                self->caretOn_ = true;
                 if (wp == VK_ESCAPE) {
                     self->hide();
                 } else if (wp == VK_RETURN) {
@@ -401,6 +440,7 @@ private:
                 return 0;
             case WM_CHAR:
                 if (wp >= 32 && wp != 127) {
+                    self->caretOn_ = true;
                     self->query_.push_back(static_cast<wchar_t>(wp));
                     self->refilter();
                     InvalidateRect(hwnd, nullptr, FALSE);
@@ -416,6 +456,8 @@ private:
                 return 0;
             }
             case WM_LBUTTONUP: {
+                SetFocus(hwnd);
+                self->caretOn_ = true;
                 const float s = self->gui_.scale();
                 if (const int row = self->hitRow(GET_Y_LPARAM(lp) / s); row >= 0) {
                     self->selected_ = row;
@@ -428,7 +470,9 @@ private:
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
-    HWND                    hwnd_ = nullptr;
+    static constexpr UINT_PTR kCaretTimer = 1;
+    HWND                    hwnd_       = nullptr;
+    bool                    caretOn_    = true;
     hw::Theme               theme_;
     Gui                     gui_;
     std::wstring            query_;

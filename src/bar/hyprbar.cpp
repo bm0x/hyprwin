@@ -23,6 +23,7 @@
 #include "api/HyprwinApi.h"
 #include "core/Config.hpp"
 #include "ipc/IpcClient.hpp"
+#include "ui/AppLauncher.hpp"
 #include "ui/ControlCenter.hpp"
 #include "ui/Dock.hpp"
 #include "ui/FluentIcons.hpp"
@@ -86,6 +87,7 @@ hw::ui::Dock                      g_dock;
 hw::ui::ControlCenter             g_controlCenter;
 hw::ui::MusicPopup                g_musicPopup;
 hw::ui::TrayPopup                 g_trayPopup;
+hw::ui::AppLauncher               g_appLauncher;
 hw::Config                        g_config;
 std::filesystem::file_time_type   g_configWriteTime{};
 HINSTANCE                         g_instance = nullptr;
@@ -417,7 +419,7 @@ bool monitorHasFullscreenApp(HMONITOR monitor) {
         L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"Windows.UI.Core.CoreWindow",
         L"HyprwinBarWindow", L"HyprwinShellWindow", L"HyprwinSearchWindow", L"HyprwinDockWindow",
         L"HyprwinControlCenterWindow", L"HyprwinMusicPopupWindow", L"HyprwinTrayPopupWindow",
-        L"HyprwinDesktopDrawerWindow", L"HyprwinGuideCardWindow", L"HyprwinClockWindow",
+        L"HyprwinDesktopDrawerWindow", L"HyprwinGuideCardWindow", L"HyprwinClockWindow", L"HyprwinAppLauncherWindow",
     };
     for (const wchar_t* ign : kIgnore) {
         if (wcscmp(cls, ign) == 0)
@@ -930,6 +932,7 @@ void reloadConfigIfChanged() {
     g_controlCenter.setConfig(g_config);
     g_musicPopup.setConfig(g_config);
     g_trayPopup.setConfig(g_config);
+    g_appLauncher.setConfig(g_config);
 }
 
 void onTick() {
@@ -1045,6 +1048,7 @@ LRESULT CALLBACK ctrlWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         g_controlCenter.hide();
         g_musicPopup.hideImmediate();
         g_trayPopup.hide();
+        g_appLauncher.onDisplayChange();
         g_dock.onDisplayChange();
         recreateBars();
         return 0;
@@ -1088,10 +1092,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     updateNowPlaying();
 
     // Floating macOS-style expandable Dock (auto-reveals on bottom edge or when all windows are minimized).
-    g_dock.onOpenApps = []() {
-        if (const HWND shell = FindWindowW(L"HyprwinShellWindow", nullptr))
-            PostMessageW(shell, WM_APP + 2, 0, 0);
-    };
+    g_dock.onOpenApps = []() { g_appLauncher.toggle(); };
     g_dock.onOpenSettings = []() { launchSettings(); };
     g_dock.create(instance);
     g_dock.setConfig(g_config);
@@ -1113,12 +1114,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     // Background Apps / Tray popup (toggled from tray icon on hyprbar).
     g_trayPopup.create(instance);
     g_trayPopup.setConfig(g_config);
+
+    // macOS Launchpad-style visual App Drawer (toggled from Dock Apps button).
+    g_appLauncher.create(instance);
+    g_appLauncher.setConfig(g_config);
     {
         BOOL anim = TRUE;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
         g_dock.setReduceMotion(!anim);
         g_controlCenter.setReduceMotion(!anim);
         g_musicPopup.setReduceMotion(!anim);
+        g_appLauncher.setReduceMotion(!anim);
     }
 
     // Real-time refresh: the core signals every state change through the
@@ -1154,6 +1160,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     hyprwin_client_disconnect();
+    g_appLauncher.destroy();
     g_trayPopup.destroy();
     g_musicPopup.destroy();
     g_controlCenter.destroy();

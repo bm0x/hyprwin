@@ -1276,21 +1276,27 @@ void paintInput(const Panel& panel) {
     const int pad = px(kPad);
 
     fill(panel.input, tk().bgSurface);
-    fill({0, panel.input.top, clientRect().right, panel.input.top + px(1)}, mix(themeBg(), themeFg(), 0.24));
+    const bool hasFocus = (GetFocus() == g_window);
+    fill({0, panel.input.top, clientRect().right, panel.input.top + px(1)}, hasFocus ? themeAccent() : mix(themeBg(), themeFg(), 0.24));
 
     text({pad, panel.input.top, pad + px(18), panel.input.bottom}, L">", themeAccent(), g_fontBold);
 
     const int textX = pad + px(22);
-    text({textX, panel.input.top, clientRect().right - px(kPad), panel.input.bottom}, g_input, themeFg(), g_font);
+    if (g_input.empty()) {
+        text({textX + px(4), panel.input.top, clientRect().right - px(kPad) - px(340), panel.input.bottom},
+             L"Escribe un comando (quit, reload, theme...)", tk().fgDisabled, g_font);
+    } else {
+        text({textX, panel.input.top, clientRect().right - px(kPad), panel.input.bottom}, g_input, themeFg(), g_font);
+    }
 
     if (g_caretOn) {
         const int caretX = textX + textWidth(g_input.substr(0, g_caret), g_font);
-        const int midY    = (panel.input.top + panel.input.bottom) / 2;
+        const int midY   = (panel.input.top + panel.input.bottom) / 2;
         fill({caretX, midY - px(9), caretX + px(2), midY + px(9)}, themeAccent());
     }
 
     const std::wstring hint = L"Esc hide  \x2502  Ctrl+Alt+S show  \x2502  Tab completes";
-    text({clientRect().right - px(kPad) - px(420), panel.input.top, clientRect().right - px(kPad), panel.input.bottom}, hint,
+    text({clientRect().right - px(kPad) - px(360), panel.input.top, clientRect().right - px(kPad), panel.input.bottom}, hint,
          tk().fgDisabled, g_font, DT_RIGHT);
 }
 
@@ -1469,12 +1475,34 @@ LRESULT CALLBACK clockWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 // The welcome panel and the desktop clock are two faces of the same shell:
 // only one is visible at a time. The clock appears when the panel is hidden,
 // so an empty desktop is never just a wallpaper.
+void focusShellReliably() {
+    if (!g_window)
+        return;
+    const HWND  curFg   = GetForegroundWindow();
+    const DWORD curTid  = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
+    const DWORD selfTid = GetCurrentThreadId();
+    bool        attached = false;
+    if (curTid && curTid != selfTid)
+        attached = AttachThreadInput(selfTid, curTid, TRUE) != FALSE;
+
+    BringWindowToTop(g_window);
+    SetForegroundWindow(g_window);
+    SetFocus(g_window);
+
+    if (attached)
+        AttachThreadInput(selfTid, curTid, FALSE);
+
+    g_caretOn = true;
+}
+
 void setShellShown(bool shown) {
     if (shown && !IsWindowVisible(g_window)) {
         g_gui.setAnim(kShowAnim, 0.f);
         InvalidateRect(g_window, nullptr, FALSE);
     }
     ShowWindow(g_window, shown ? SW_SHOW : SW_HIDE);
+    if (shown)
+        focusShellReliably();
     if (g_clockWindow)
         ShowWindow(g_clockWindow, shown ? SW_HIDE : SW_SHOWNOACTIVATE);
     g_guide.setVisible(!shown);
@@ -1786,6 +1814,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (++g_ticks % kRefreshTicks == 0)
                 refreshCore();
 
+            if (IsWindowVisible(hwnd) && GetForegroundWindow() == hwnd && GetFocus() != hwnd)
+                SetFocus(hwnd);
+
             // Activation can fail when the panel was summoned programmatically;
             // after a short grace, hide if another application owns the
             // foreground. The welcome surface must never sit over real work.
@@ -1815,17 +1846,19 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_LBUTTONDOWN: {
+            SetFocus(hwnd);
+            g_caretOn = true;
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             g_gui.mx = dip(point.x);
             g_gui.my = dip(point.y);
             if (g_section == Section::Settings && chipAt(point) < 0 && !inside(closeRect(), point)) {
-                SetFocus(hwnd);
                 SetCapture(hwnd);
                 g_gui.down = g_gui.downEdge = true;
                 invalidate();
                 return 0;
             }
             click(point);
+            invalidateInput();
             return 0;
         }
         case WM_LBUTTONUP: {
@@ -1872,6 +1905,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (LOWORD(wParam) == WA_ACTIVE || LOWORD(wParam) == WA_CLICKACTIVE) {
                 g_wasActive = true;
                 g_shownTick = g_ticks;
+                SetFocus(hwnd);
+                g_caretOn = true;
+                invalidateInput();
             } else if (LOWORD(wParam) == WA_INACTIVE && g_wasActive) {
                 // Welcome surface, not an overlay: when another application
                 // takes focus it gets out of the way. In-process windows
@@ -1887,7 +1923,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case kMsgSummon:
             g_shownTick = g_ticks;
             setShellShown(true);
-            SetForegroundWindow(hwnd);
+            focusShellReliably();
             return 0;
         case kMsgOpenSearch:
             g_search.toggle();
