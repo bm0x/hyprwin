@@ -27,6 +27,8 @@
 #include "ui/Dock.hpp"
 #include "ui/FluentIcons.hpp"
 #include "ui/Gui.hpp"
+#include "ui/MusicPopup.hpp"
+#include "ui/TrayPopup.hpp"
 
 namespace {
 
@@ -74,6 +76,7 @@ struct Bar {
     std::map<HICON, ID2D1Bitmap*>                    iconBitmaps{};
     std::uint32_t                                    bitmapGen = 0;
     hw::ui::Rect                                     nowPlayingRect{};
+    hw::ui::Rect                                     trayBtnRect{};
     hw::ui::Rect                                     controlBtnRect{};
 };
 
@@ -81,6 +84,8 @@ std::vector<std::unique_ptr<Bar>> g_bars;
 HWND                              g_ctrlHwnd = nullptr;
 hw::ui::Dock                      g_dock;
 hw::ui::ControlCenter             g_controlCenter;
+hw::ui::MusicPopup                g_musicPopup;
+hw::ui::TrayPopup                 g_trayPopup;
 hw::Config                        g_config;
 std::filesystem::file_time_type   g_configWriteTime{};
 HINSTANCE                         g_instance = nullptr;
@@ -626,7 +631,16 @@ void paint(Bar& bar) {
         const float cch    = g.anim(90, (g.hit(ccR) || ccOpen) ? 1.f : 0.f);
         g.fill(ccR, withAlpha(accent, ccOpen ? 0.28f : (0.16f * cch)), radius::sm);
         g.icon(ccR, fluent::kOptions, mix(fg, accent, ccOpen ? 1.f : cch), 15.f);
-        rightX = ccR.x - 6.f;
+        rightX = ccR.x - 4.f;
+
+        // Background Apps / Tray toggle pill
+        const Rect trR{rightX - 28.f, 3.f, 28.f, H - 6.f};
+        bar.trayBtnRect = trR;
+        const bool  trOpen = g_trayPopup.isVisible();
+        const float trh    = g.anim(91, (g.hit(trR) || trOpen) ? 1.f : 0.f);
+        g.fill(trR, withAlpha(accent, trOpen ? 0.28f : (0.16f * trh)), radius::sm);
+        g.icon(trR, fluent::kApps, mix(fg, accent, trOpen ? 1.f : trh), 14.f);
+        rightX = trR.x - 6.f;
 
         // Battery indicator (laptops)
         if (g_hasBattery) {
@@ -667,6 +681,7 @@ void paint(Bar& bar) {
             cursor += step;
         }
         bar.nowPlayingRect = {};
+        bar.trayBtnRect    = {};
         bar.controlBtnRect = {};
     }
 
@@ -703,16 +718,31 @@ void onClick(const Bar& bar, int x, int y) {
     }
 
     if (bar.controlBtnRect.contains(fx, fy)) {
+        g_musicPopup.hideImmediate();
+        g_trayPopup.hide();
         g_controlCenter.setNowPlaying(g_nowPlaying);
         g_controlCenter.toggle(bar.monitor);
         InvalidateRect(bar.hwnd, nullptr, FALSE);
         return;
     }
 
-    if (bar.nowPlayingRect.contains(fx, fy) && g_mediaHwnd && IsWindow(g_mediaHwnd)) {
-        if (IsIconic(g_mediaHwnd))
-            ShowWindow(g_mediaHwnd, SW_RESTORE);
-        SetForegroundWindow(g_mediaHwnd);
+    if (bar.trayBtnRect.contains(fx, fy)) {
+        g_controlCenter.hide();
+        g_musicPopup.hideImmediate();
+        g_trayPopup.toggle(bar.monitor);
+        InvalidateRect(bar.hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (bar.nowPlayingRect.contains(fx, fy)) {
+        g_controlCenter.hide();
+        g_trayPopup.hide();
+        POINT anchor{static_cast<int>((bar.nowPlayingRect.x + bar.nowPlayingRect.w * 0.5f) * s), 0};
+        ClientToScreen(bar.hwnd, &anchor);
+        g_musicPopup.setNowPlaying(g_nowPlaying);
+        g_musicPopup.toggle(bar.monitor, anchor.x);
+        InvalidateRect(bar.hwnd, nullptr, FALSE);
+        return;
     }
 }
 
@@ -855,6 +885,8 @@ void reloadConfigIfChanged() {
         positionBar(*bar);
     g_dock.setConfig(g_config);
     g_controlCenter.setConfig(g_config);
+    g_musicPopup.setConfig(g_config);
+    g_trayPopup.setConfig(g_config);
 }
 
 void onTick() {
@@ -863,6 +895,7 @@ void onTick() {
     updateTitle();
     updateNowPlaying();
     g_controlCenter.setNowPlaying(g_nowPlaying);
+    g_musicPopup.setNowPlaying(g_nowPlaying);
 
     for (const auto& bar : g_bars) {
         queryCore(*bar);
@@ -967,6 +1000,8 @@ LRESULT CALLBACK ctrlWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
     if (message == WM_TIMER && wParam == kDisplayTimerId) {
         KillTimer(hwnd, kDisplayTimerId);
         g_controlCenter.hide();
+        g_musicPopup.hideImmediate();
+        g_trayPopup.hide();
         g_dock.onDisplayChange();
         recreateBars();
         return 0;
@@ -1030,11 +1065,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     g_controlCenter.create(instance);
     g_controlCenter.setConfig(g_config);
     g_controlCenter.setNowPlaying(g_nowPlaying);
+
+    // Animated floating Music Player mini-card (toggled from Now Playing pill).
+    g_musicPopup.onMediaKey    = [](WORD vk) { sendMediaKey(vk); };
+    g_musicPopup.onFocusPlayer = []() {
+        if (g_mediaHwnd && IsWindow(g_mediaHwnd)) {
+            if (IsIconic(g_mediaHwnd))
+                ShowWindow(g_mediaHwnd, SW_RESTORE);
+            SetForegroundWindow(g_mediaHwnd);
+        }
+    };
+    g_musicPopup.create(instance);
+    g_musicPopup.setConfig(g_config);
+    g_musicPopup.setNowPlaying(g_nowPlaying);
+
+    // Background Apps / Tray popup (toggled from tray icon on hyprbar).
+    g_trayPopup.create(instance);
+    g_trayPopup.setConfig(g_config);
     {
         BOOL anim = TRUE;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
         g_dock.setReduceMotion(!anim);
         g_controlCenter.setReduceMotion(!anim);
+        g_musicPopup.setReduceMotion(!anim);
     }
 
     // Real-time refresh: the core signals every state change through the
@@ -1070,6 +1123,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     hyprwin_client_disconnect();
+    g_trayPopup.destroy();
+    g_musicPopup.destroy();
     g_controlCenter.destroy();
     g_dock.destroy();
     destroyBars();

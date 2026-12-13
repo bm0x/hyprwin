@@ -199,7 +199,8 @@ private:
                 if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 || wcscmp(cls, L"HyprwinBarWindow") == 0 ||
                     wcscmp(cls, L"HyprwinDockWindow") == 0 || wcscmp(cls, L"HyprwinClockWindow") == 0 ||
                     wcscmp(cls, L"HyprwinGuideCardWindow") == 0 || wcscmp(cls, L"HyprwinControlCenterWindow") == 0 ||
-                    wcscmp(cls, L"HyprwinDesktopDrawerWindow") == 0 || wcscmp(cls, L"HyprwinSearchWindow") == 0)
+                    wcscmp(cls, L"HyprwinDesktopDrawerWindow") == 0 || wcscmp(cls, L"HyprwinMusicPopupWindow") == 0 ||
+                    wcscmp(cls, L"HyprwinTrayPopupWindow") == 0 || wcscmp(cls, L"HyprwinSearchWindow") == 0)
                     return TRUE;
 
                 wchar_t title[128]{};
