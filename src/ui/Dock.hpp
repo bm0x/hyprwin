@@ -335,8 +335,6 @@ private:
             return;
         }
 
-        refreshApps();
-
         const HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO    mi{sizeof(mi)};
         if (!GetMonitorInfoW(primary, &mi))
@@ -346,9 +344,17 @@ private:
         GetCursorPos(&pt);
         RECT wr{};
         GetWindowRect(hwnd_, &wr);
-        const bool overDock   = IsWindowVisible(hwnd_) && pt.x >= wr.left - 18 && pt.x <= wr.right + 18 && pt.y >= shownY_ - 14 && pt.y <= mi.rcMonitor.bottom;
+        const bool visible    = IsWindowVisible(hwnd_) != FALSE;
+        const bool overDock   = visible && pt.x >= wr.left - 18 && pt.x <= wr.right + 18 && pt.y >= shownY_ - 14 && pt.y <= mi.rcMonitor.bottom;
         const bool nearBottom = pt.y >= mi.rcMonitor.bottom - 10 && pt.x >= mi.rcMonitor.left && pt.x <= mi.rcMonitor.right;
-        wantVisible_          = allMinimized_ || nearBottom || overDock;
+        const bool approaching = pt.y >= mi.rcMonitor.bottom - 48 && pt.x >= mi.rcMonitor.left && pt.x <= mi.rcMonitor.right;
+
+        // Battery optimization: only enumerate all windows when the Dock is visible,
+        // the cursor is approaching the bottom edge, or once every ~1.2s while idle.
+        if (visible || approaching || (++idlePollTick_ % 8 == 0))
+            refreshApps();
+
+        wantVisible_ = allMinimized_ || nearBottom || overDock;
 
         const UINT dpi       = GetDpiForWindow(hwnd_);
         const int  slotCount = static_cast<int>(items_.size()) + 2; // Apps drawer + open apps + Settings
@@ -581,6 +587,7 @@ private:
     bool                          frameTimer_   = false;
     bool                          allMinimized_ = false;
     bool                          wantVisible_  = false;
+    int                           idlePollTick_ = 0;
     float                         slideT_       = 0.f;
     int                           targetX_ = 0, shownY_ = 0, hiddenY_ = 0, targetW_ = 320, targetH_ = 76;
     std::vector<HWND>             order_;

@@ -10,31 +10,22 @@ para plugins.
 No es un port de Hyprland ni reemplaza DWM: Windows mantiene su compositor y
 Hyprwin se ejecuta en user space, encima de Win32.
 
-## Estado
+## Estado (v0.3.0)
 
-Fase 1 completa + fase 2 en curso:
+Suite nativa Direct2D/DirectWrite estilo Hyprland lista para entrega:
 
-- [x] Motor de layouts intercambiables: dwindle, master y monocle (geometría portada del original, con tests)
-- [x] Gestor de ventanas Win32: hotkeys, tiling, restauración de posiciones, multi-monitor
-- [x] Workspaces por monitor con ocultado/restaurado de ventanas
-- [x] Config `hyprwin.conf` con nombres de claves estilo Hyprland, recarga al guardar
-- [x] IPC por named pipe + cliente `hyprwinctl`
-- [x] Gaps internos/externos separados, reglas por proceso y debounce de eventos
-- [x] Cambio de layout en caliente (atajo o IPC)
-- [x] Icono de bandeja con menú (tiling, layout, workspaces, salir)
-- [x] `hyprbar`: barra propia por monitor en 4 bordes, con reserva de área de trabajo
-- [x] `hyprwin-settings`: panel de opciones sobre IPC + archivo
-- [x] `hyprshell`: superficie de shell centrada en pantalla (consola, ajustes,
-      temas, widgets) con ocultado opcional de escritorio y taskbar
-- [x] Sistema de temas (`theme:*`) compartido por barra y settings
-- [x] API interna compartida (`hyprwin_api.dll`): estado en memoria compartida
-      y evento de cambio, para que los frontends reaccionen en tiempo real
-      (sin sondeo al pipe)
-- [x] Validador de paquetes de widgets (manifiesto, rutas, permisos, tamaño)
-- [ ] Host de widgets WebView2 (fase 2)
+- [x] **Lanzador maestro (`Hyprwin.exe`)** e instalador MSI (`dist\hyprwin-0.3.0.msi`) con ejecutables internos aislados en `bin\` y tipografías empaquetadas (`JetBrainsMono Nerd Font` + `Microsoft Fluent UI System Icons`)
+- [x] **Motor de layouts intercambiables**: `dwindle`, `master` y `monocle` (con tests unitarios), redimensionado en vivo con `Shift` + cursor / drag y exclusión automática de juegos y apps en pantalla completa
+- [x] **Workspaces por monitor (1–9)** con recuperación tras reinicio, hot-plug HDMI seguro y bordes/esquinas DWM redondeadas con color de acento
+- [x] **`hyprbar` (Direct2D + AppBar nativo)**: fecha/hora, workspaces con iconos reales de ventanas, isla de música (Spotify, navegadores y clientes YouTube Music) con tarjeta flotante animada, batería, bandeja de segundo plano en cuadrícula desplazable con menú contextual y **Centro de Control flotante** (Wi-Fi, Bluetooth, volumen/micrófono Core Audio, brillo WMI/DDC, multimedia y energía con confirmación)
+- [x] **Dock flotante estilo macOS** con orden estable, iconos nativos, animaciones suaves y **Cajón de aplicaciones estilo Launchpad** (buscador + carpetas *Aplicaciones / Sistema / Desarrollo* + menú contextual)
+- [x] **Buscador global Spotlight** (`Win+Espacio` / `Ctrl+Alt+Espacio`), **Mini explorador de escritorio** (`Ctrl+Alt+D`), **Reloj transparente** en escritorio y **Tarjeta de atajos** descartable
+- [x] **`hyprshell` y `hyprwin-settings` unificados** en Direct2D con 6 presets oficiales (`tokyonight`, `catppuccin`, `gruvbox`, `dracula`, `nord`, `everforest`)
+- [x] **Endurecimiento de seguridad local**: `PIPE_REJECT_REMOTE_CLIENTS`, DACLs de solo propietario en IPC y memoria compartida, `SetDefaultDllDirectories` y rutas absolutas en `System32`
+- [x] **Optimización de batería**: repintado por cambio real en `hyprbar` y suspensión de escaneos en reposo en `Dock` y `hyprshell`
+- [ ] Host de widgets WebView2 con firma Ed25519 (próxima fase)
 
-Diseño completo en [docs/DESIGN.md](docs/DESIGN.md) y plan de fases en
-[docs/ROADMAP.md](docs/ROADMAP.md).
+Diseño completo en [docs/DESIGN.md](docs/DESIGN.md), guía visual en [docs/DESIGN-GUIDE.md](docs/DESIGN-GUIDE.md) y plan de fases en [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Compilar
 

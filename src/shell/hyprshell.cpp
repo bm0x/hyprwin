@@ -1808,8 +1808,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             }
             if (wParam != kTimerId)
                 break;
-            g_caretOn = !g_caretOn;
-            invalidateInput();
+            if (IsWindowVisible(hwnd)) {
+                g_caretOn = !g_caretOn;
+                invalidateInput();
+            }
             refreshClock();
             if (++g_ticks % kRefreshTicks == 0)
                 refreshCore();

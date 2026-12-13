@@ -936,17 +936,42 @@ void reloadConfigIfChanged() {
 }
 
 void onTick() {
+    static int tickCount = 0;
+    ++tickCount;
+
+    const std::wstring prevClock      = g_clock;
+    const std::wstring prevDate       = g_shortDate;
+    const std::wstring prevTitle      = g_title;
+    const std::wstring prevNowPlaying = g_nowPlaying;
+    const int          prevBattery    = g_batteryPct;
+    const bool         prevHasBattery = g_hasBattery;
+
     reloadConfigIfChanged();
     updateClock();
     updateTitle();
-    updateNowPlaying();
-    g_controlCenter.setNowPlaying(g_nowPlaying);
-    g_musicPopup.setNowPlaying(g_nowPlaying);
+
+    // Battery optimization: poll media player windows every 2s when popups are closed
+    // (1s when MusicPopup or ControlCenter is open for snappy updates).
+    if ((tickCount % 2 == 0) || g_musicPopup.isVisible() || g_controlCenter.isVisible()) {
+        updateNowPlaying();
+        g_controlCenter.setNowPlaying(g_nowPlaying);
+        g_musicPopup.setNowPlaying(g_nowPlaying);
+    }
+
+    const bool textChanged = (g_clock != prevClock || g_shortDate != prevDate || g_title != prevTitle ||
+                              g_nowPlaying != prevNowPlaying || g_batteryPct != prevBattery || g_hasBattery != prevHasBattery);
 
     for (const auto& bar : g_bars) {
+        const int         prevWs     = bar->workspace;
+        const bool        prevOnline = bar->online;
+        const std::size_t prevWinCnt = bar->workspaceWindows[static_cast<std::size_t>(std::clamp(bar->workspace - 1, 0, kWorkspaceCount - 1))].size();
+
         queryCore(*bar);
         positionBar(*bar);
-        InvalidateRect(bar->hwnd, nullptr, FALSE);
+
+        const std::size_t curWinCnt = bar->workspaceWindows[static_cast<std::size_t>(std::clamp(bar->workspace - 1, 0, kWorkspaceCount - 1))].size();
+        if (textChanged || bar->workspace != prevWs || bar->online != prevOnline || curWinCnt != prevWinCnt)
+            InvalidateRect(bar->hwnd, nullptr, FALSE);
     }
 }
 
