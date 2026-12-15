@@ -205,7 +205,8 @@ bool isProcessSkipped(HWND hwnd) {
 }
 
 // Detects exclusive or borderless fullscreen apps and games so Hyprwin never
-// tiles, resizes, or decorates them.
+// tiles, resizes, or decorates them. Standard maximized desktop windows
+// (WS_CAPTION + IsZoomed) are NOT treated as fullscreen games.
 bool isFullscreenWindow(HWND hwnd) {
     if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd))
         return false;
@@ -214,9 +215,16 @@ bool isFullscreenWindow(HWND hwnd) {
 
     wchar_t cls[64]{};
     GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
-    if (lstrcmpW(cls, L"Progman") == 0 || lstrcmpW(cls, L"WorkerW") == 0 || lstrcmpW(cls, kBarWindowClass) == 0 ||
-        lstrcmpW(cls, L"HyprwinShellWindow") == 0 || lstrcmpW(cls, L"HyprwinSearchWindow") == 0)
-        return false;
+    static const wchar_t* const kIgnore[] = {
+        L"Progman", L"WorkerW", kBarWindowClass, L"HyprwinShellWindow", L"HyprwinSearchWindow",
+        L"HyprwinDockWindow", L"HyprwinControlCenterWindow", L"HyprwinAppLauncherWindow",
+        L"HyprwinDesktopDrawerWindow", L"HyprwinMusicPopupWindow", L"HyprwinTrayPopupWindow",
+        L"HyprwinGuideCardWindow", L"HyprwinClockWindow",
+    };
+    for (const wchar_t* ign : kIgnore) {
+        if (lstrcmpW(cls, ign) == 0)
+            return false;
+    }
 
     RECT wr{};
     if (!GetWindowRect(hwnd, &wr))
@@ -233,16 +241,22 @@ bool isFullscreenWindow(HWND hwnd) {
         return false;
 
     const LONG_PTR style      = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    const bool     borderless = (style & WS_CAPTION) != WS_CAPTION || (style & WS_POPUP) != 0;
-    const bool     overTaskbar = (m.bottom - m.top) > (mi.rcWork.bottom - mi.rcWork.top) ||
-                                 (m.right - m.left) > (mi.rcWork.right - mi.rcWork.left);
-    return borderless || overTaskbar;
+    const bool     hasCaption = (style & WS_CAPTION) == WS_CAPTION;
+    const bool     borderless = !hasCaption || (style & WS_POPUP) != 0;
+    if (IsZoomed(hwnd) && hasCaption && !borderless)
+        return false;
+    return borderless;
 }
 
 bool isRunningFullscreenGame() {
+    // Only pause tiling globally for true exclusive D3D/Vulkan fullscreen games.
+    // Do NOT check QUNS_BUSY (state 2): Windows reports QUNS_BUSY whenever the
+    // taskbar is hidden with a maximized app, Focus Assist is active, or any
+    // app covers a monitor — which would freeze tiling across the whole system.
+    // Borderless fullscreen games are already handled per-monitor by isFullscreenWindow().
     QUERY_USER_NOTIFICATION_STATE state{};
     if (SUCCEEDED(SHQueryUserNotificationState(&state))) {
-        if (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY || state == QUNS_PRESENTATION_MODE)
+        if (state == QUNS_RUNNING_D3D_FULL_SCREEN)
             return true;
     }
     return false;
@@ -1602,6 +1616,10 @@ LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         case WM_DISPLAYCHANGE:
             handleDisplayChange();
             return 0;
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)
+                handleDisplayChange();
+            return TRUE;
         case WM_DESTROY:
             stopShell();
             stopBar();
